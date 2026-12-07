@@ -45,7 +45,7 @@ import os
 import re
 import sys
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import cv2
@@ -64,12 +64,12 @@ else:
 # 0. CONFIGURATION - calibrated ROIs (x, y, w, h) for 1000x2400 warped sheet
 # ===========================================================================
 
-TARGET_SIZE = (1000, 2400)       # (width, height) of the normalized page
+TARGET_SIZE = (1000, 2400)       # (width, height) fallback normalized page when no template specifies canvas
 FILL_THRESHOLD = 0.25            # main fill-ratio threshold; configurable via CLI
 PARTIAL_THRESHOLD = 0.14         # faint marks need this + a clear lead over runners-up
 PARTIAL_DOMINANCE = 1.15         # best_ratio must beat 2nd-best by this factor
-# Continuous ink-darkness score (red channel) catches faint/partial pencil marks
-# that Otsu binary thresholding can miss entirely.
+# Continuous ink-darkness score catches faint/partial pencil marks
+# that binary thresholding can miss entirely.
 PARTIAL_INK_MIN = 0.10           # minimum mean darkness (0=white, 1=black)
 PARTIAL_INK_DOMINANCE = 1.15     # ink score must beat runner-up by this factor
 PARTIAL_INK_GAP = 0.04           # ...or by this absolute amount
@@ -77,7 +77,7 @@ PARTIAL_INK_GAP = 0.04           # ...or by this absolute amount
 # "darkest" accepts the darkest one; "unique" flags the position for review.
 MULTI_BUBBLE_MODE = "darkest"
 MULTI_BUBBLE_CHOICES = ("darkest", "unique")
-CELL_PAD = 0.08                  # sample inner 84% of each bubble cell
+CELL_PAD = 0.08                  # sample inner 84% of each bubble cell (fallback)
 DIGITS = "0123456789"
 
 # Canonical (warped page) positions of the four extreme fiducials.
@@ -121,6 +121,56 @@ class FieldSpec:
     orientation: str = "vertical"                      # "vertical" (cols=items, rows=options) or "horizontal" (rows=questions, cols=options)
     choices: str = "0123456789"                        # option labels (e.g. "ABCD" or "0123456789")
     start_question: int = 1                            # starting serial number for MCQ blocks
+    option_labels: Optional[Tuple[str, ...]] = None    # full option labels tuple
+    fill_threshold: Optional[float] = None             # per-field fill threshold override (0..1)
+    bubble_diameter_factor: Optional[float] = None     # per-field bubble diameter factor
+    local_alignment: bool = True                       # enable local bubble center snapping
+    digits_only: bool = True                           # OCR digit restriction
+    item_prefix: str = "Q"                             # prefix for MCQ item keys
+    field_type: str = "grid"                           # "grid", "mcq", "printed", "handwritten", "barcode"
+    enabled: bool = True
+
+
+@dataclass
+class AlignmentConfig:
+    mode: str = "auto"                                 # "auto", "anchors", "fiducials_6", "margin_squares", "none"
+    anchors: Tuple[Tuple[float, float], ...] = ()
+    search_radius: float = 48.0
+    margin_mode: str = ""
+
+
+@dataclass
+class GradingConfig:
+    enabled: bool = False
+    marks_per_correct: float = 1.0
+    negative_marking: bool = False
+    negative_marks_per_wrong: float = 0.25
+    multiple_mark_policy: str = "ZERO_MARKS"
+    answer_key: Optional[Dict[str, str]] = None
+    answer_keys: Optional[Dict[str, Dict[str, str]]] = None
+    paper_code_key: str = ""
+
+
+@dataclass
+class TemplateConfig:
+    """Normalized template configuration loaded from any supported JSON schema."""
+    fields: List[FieldSpec]
+    name: str = "OMR Template"
+    barcode_roi: Optional[Tuple[int, int, int, int]] = None
+    multi_bubble_mode: str = MULTI_BUBBLE_MODE
+    canvas_size: Tuple[int, int] = TARGET_SIZE
+    alignment: Optional[Any] = None
+    color_dropout: str = "AUTO"                        # "AUTO" | "RED" | "BLUE" | "GREEN" | "NONE"
+    local_grid_alignment: bool = True
+    bubble_diameter_factor: Optional[float] = None
+    grading: Optional[Any] = None
+    answer_key: Optional[Dict[str, str]] = None
+    answer_keys: Optional[Dict[str, Dict[str, str]]] = None
+    paper_code_key: Optional[str] = None
+    validation_rules: List[Dict[str, Any]] = field(default_factory=list)
+    export_column_order: List[str] = field(default_factory=list)
+    fiducial_margin_mode: Optional[str] = ""
+    source_schema: str = "gui"
 
 
 # Built-in fallback for the original 1000x2400 sheet. Used only when no
@@ -318,12 +368,264 @@ def detect_timing_bars(gray: np.ndarray) -> List[Dict[str, Any]]:
     return bars
 
 
+def _align_from_template_anchors(
+    gray: np.ndarray,
+    tw: int,
+    th: int,
+    alignment_cfg: Any,
+    debug: Optional[np.ndarray] = None,
+) -> Optional[Tuple[np.ndarray, Dict[str, Any]]]:
+    """Locate template-defined fiducial anchors and compute homography -> (tw, th)."""
+    if isinstance(alignment_cfg, AlignmentConfig):
+        anchors_raw = [{"x": p[0], "y": p[1]} for p in alignment_cfg.anchors]
+        base_rad = float(alignment_cfg.search_radius or 48.0)
+    else:
+        anchors_raw = (alignment_cfg or {}).get("anchors") or []
+        base_rad = float((alignment_cfg or {}).get("search_radius",
+                         (alignment_cfg or {}).get("searchRadius", 48.0)) or 48.0)
+    if len(anchors_raw) < 4:
+        return None
+    h, w = gray.shape
+    sx, sy = w / float(tw), h / float(th)
+    search_r = max(36, int(round(max(base_rad * max(sx, sy), 0.055 * min(w, h)))))
+
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    src_pts: List[Tuple[float, float]] = []
+    dst_pts: List[Tuple[float, float]] = []
+
+    for anchor in anchors_raw:
+        if isinstance(anchor, dict):
+            ax = float(anchor["x"])
+            ay = float(anchor["y"])
+            exp_w = float(anchor.get("expectedWidth", 0.0) or 0.0) * sx
+            exp_h = float(anchor.get("expectedHeight", 0.0) or 0.0) * sy
+        else:
+            ax, ay = float(anchor[0]), float(anchor[1])
+            exp_w = exp_h = 0.0
+        ex, ey = ax * sx, ay * sy
+        x1 = max(0, int(round(ex - search_r)))
+        y1 = max(0, int(round(ey - search_r)))
+        x2 = min(w, int(round(ex + search_r)))
+        y2 = min(h, int(round(ey + search_r)))
+        win = blurred[y1:y2, x1:x2]
+        if win.size == 0:
+            continue
+
+        _, bw = cv2.threshold(win, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+        contours, _ = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        min_area = max(36.0, 0.00008 * w * h)
+        max_area = 0.015 * w * h
+
+        best_cand: Optional[Tuple[float, Tuple[float, float]]] = None
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt))
+            if not (min_area <= area <= max_area):
+                continue
+            bx, by, bw_, bh_ = cv2.boundingRect(cnt)
+            if bw_ < 5 or bh_ < 5:
+                continue
+            aspect = bw_ / float(bh_)
+            if not (0.55 <= aspect <= 1.80):
+                continue
+            extent = area / float(bw_ * bh_)
+            if extent < 0.60:
+                continue
+            if exp_w > 4 and exp_h > 4:
+                if not (0.45 * exp_w <= bw_ <= 1.9 * exp_w and 0.45 * exp_h <= bh_ <= 1.9 * exp_h):
+                    continue
+            moments = cv2.moments(cnt)
+            if moments["m00"] <= 0:
+                continue
+            cx = moments["m10"] / moments["m00"] + x1
+            cy = moments["m01"] / moments["m00"] + y1
+            dist = float(np.hypot(cx - ex, cy - ey))
+            if dist > search_r * 0.95:
+                continue
+            score = dist - 0.12 * np.sqrt(area) - 10.0 * extent
+            if best_cand is None or score < best_cand[0]:
+                best_cand = (score, (float(cx), float(cy)))
+
+        if best_cand is not None:
+            cx, cy = best_cand[1]
+            src_pts.append((cx, cy))
+            dst_pts.append((ax, ay))
+            if debug is not None:
+                cv2.circle(debug, (int(round(cx)), int(round(cy))), 12, (0, 255, 255), 3)
+
+    if len(src_pts) < 4:
+        return None
+
+    src_arr = np.float32(src_pts)
+    dst_arr = np.float32(dst_pts)
+    if len(src_pts) == 4:
+        H = cv2.getPerspectiveTransform(src_arr, dst_arr)
+    else:
+        H, _ = cv2.findHomography(src_arr, dst_arr, cv2.RANSAC, 5.0)
+        if H is None:
+            H = estimate_homography(src_pts, dst_pts)
+
+    projected = cv2.perspectiveTransform(src_arr.reshape(-1, 1, 2), H).reshape(-1, 2)
+    reproj_err = float(np.mean(np.linalg.norm(projected - dst_arr, axis=1)))
+    if reproj_err > max(20.0, 0.015 * max(tw, th)):
+        return None
+
+    return H, {
+        "method": f"{len(src_pts)}-anchor template homography",
+        "fiducials_detected": len(src_pts),
+        "fiducials_used": len(src_pts),
+        "fiducial_centers": [[round(p[0], 1), round(p[1], 1)] for p in src_pts],
+        "reprojection_error_px": round(reproj_err, 3),
+    }
+
+
+def _align_margin_squares(
+    gray: np.ndarray,
+    tw: int,
+    th: int,
+    debug: Optional[np.ndarray] = None,
+) -> Optional[Tuple[np.ndarray, Dict[str, Any]]]:
+    """Detect 4 corner dark registration squares and warp them to page corners."""
+    h, w = gray.shape
+    _, binary = cv2.threshold(gray, 115, 255, cv2.THRESH_BINARY_INV)
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_side = min(w, h) * 0.020
+    max_side = min(w, h) * 0.065
+    candidates: List[Tuple[float, float, float]] = []
+    for cnt in contours:
+        x, y, cw, ch = cv2.boundingRect(cnt)
+        if not (min_side <= cw <= max_side and min_side <= ch <= max_side):
+            continue
+        aspect = cw / float(max(ch, 1))
+        area = float(cv2.contourArea(cnt))
+        extent = area / float(max(cw * ch, 1))
+        if 0.72 <= aspect <= 1.35 and extent >= 0.78:
+            candidates.append((x + cw / 2.0, y + ch / 2.0, area))
+    if len(candidates) < 4:
+        return None
+
+    pts = np.array([(c[0], c[1]) for c in candidates], dtype=np.float32)
+    areas = np.array([c[2] for c in candidates], dtype=np.float32)
+    cx_img, cy_img = w / 2.0, h / 2.0
+
+    def _pick(mask: np.ndarray, score_fn: Any) -> Optional[np.ndarray]:
+        idxs = np.where(mask)[0]
+        if len(idxs) == 0:
+            return None
+        best_i = max(idxs, key=lambda i: (score_fn(i), areas[i]))
+        return pts[best_i]
+
+    tl = _pick((pts[:, 0] < cx_img) & (pts[:, 1] < cy_img), lambda i: -(pts[i, 0] + pts[i, 1]))
+    tr = _pick((pts[:, 0] >= cx_img) & (pts[:, 1] < cy_img), lambda i: pts[i, 0] - pts[i, 1])
+    br = _pick((pts[:, 0] >= cx_img) & (pts[:, 1] >= cy_img), lambda i: pts[i, 0] + pts[i, 1])
+    bl = _pick((pts[:, 0] < cx_img) & (pts[:, 1] >= cy_img), lambda i: pts[i, 1] - pts[i, 0])
+    if any(p is None for p in (tl, tr, br, bl)):
+        return None
+
+    src = np.array([tl, tr, br, bl], dtype=np.float32)
+    dst = np.array([[0, 0], [tw - 1, 0], [tw - 1, th - 1], [0, th - 1]], dtype=np.float32)
+    if debug is not None:
+        for p in src:
+            cv2.circle(debug, (int(round(p[0])), int(round(p[1]))), 14, (0, 255, 255), 3)
+    H = cv2.getPerspectiveTransform(src, dst)
+    return H, {
+        "method": "4-corner margin squares homography",
+        "fiducials_detected": len(candidates),
+        "fiducials_used": 4,
+        "fiducial_centers": [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in src],
+    }
+
+
+def _estimate_slight_skew(gray: np.ndarray) -> float:
+    """Estimate minor rotational skew (in degrees) from long horizontal/vertical lines."""
+    h, w = gray.shape
+    scale = min(1.0, 1200.0 / float(max(h, w)))
+    small = cv2.resize(gray, (max(1, int(w * scale)), max(1, int(h * scale))))
+    edges = cv2.Canny(small, 60, 180)
+    min_len = int(0.18 * min(small.shape[:2]))
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 720.0, threshold=80,
+                            minLineLength=max(40, min_len), maxLineGap=15)
+    if lines is None:
+        return 0.0
+    angles: List[float] = []
+    for line in lines:
+        x1, y1, x2, y2 = line[0]
+        dx, dy = float(x2 - x1), float(y2 - y1)
+        length = np.hypot(dx, dy)
+        if length < 40:
+            continue
+        ang = float(np.degrees(np.arctan2(dy, dx)))
+        # Fold near-horizontal and near-vertical lines to [-45, 45]
+        while ang <= -45.0:
+            ang += 90.0
+        while ang > 45.0:
+            ang -= 90.0
+        if abs(ang) <= 8.0:
+            angles.append(ang)
+    if len(angles) < 4:
+        return 0.0
+    med = float(np.median(angles))
+    return med if 0.18 <= abs(med) <= 8.0 else 0.0
+
+
 def align_sheet(image: np.ndarray, target_size: Tuple[int, int],
-                debug: Optional[np.ndarray] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
+                debug: Optional[np.ndarray] = None,
+                template_config: Optional[TemplateConfig] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Deskew + perspective-correct + crop to a fixed-size normalized canvas."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     tw, th = target_size
 
+    # 1. Template-defined anchor alignment (works for any sheet with anchors)
+    if template_config and template_config.alignment:
+        align_cfg = template_config.alignment
+        if isinstance(align_cfg, AlignmentConfig):
+            mode = str(align_cfg.mode or "").upper()
+            has_anchors = len(align_cfg.anchors) >= 4
+            margin_mode = align_cfg.margin_mode
+        else:
+            mode = str(align_cfg.get("mode", "")).upper()
+            has_anchors = len(align_cfg.get("anchors") or []) >= 4
+            margin_mode = str(align_cfg.get("margin_mode", ""))
+        if has_anchors and mode in ("ANCHORS", "FIDUCIALS", "AUTO", ""):
+            res = _align_from_template_anchors(gray, tw, th, align_cfg, debug=debug)
+            if res is not None:
+                H, meta = res
+                warped = cv2.warpPerspective(image, H, (tw, th), flags=cv2.INTER_CUBIC,
+                                             borderMode=cv2.BORDER_REPLICATE)
+                meta.update({
+                    "timing_bars_detected": 0,
+                    "target_size": [tw, th],
+                    "homography": [[round(float(v), 6) for v in row] for row in H],
+                })
+                return warped, meta
+        if margin_mode == "inner_printed_squares" or mode == "MARGIN_SQUARES":
+            res = _align_margin_squares(gray, tw, th, debug=debug)
+            if res is not None:
+                H, meta = res
+                warped = cv2.warpPerspective(image, H, (tw, th), flags=cv2.INTER_CUBIC,
+                                             borderMode=cv2.BORDER_REPLICATE)
+                meta.update({
+                    "timing_bars_detected": 0,
+                    "target_size": [tw, th],
+                    "homography": [[round(float(v), 6) for v in row] for row in H],
+                })
+                return warped, meta
+
+    # 2. Inner printed margin squares (legacy attribute check)
+    if template_config and getattr(template_config, "fiducial_margin_mode", "") == "inner_printed_squares":
+        res = _align_margin_squares(gray, tw, th, debug=debug)
+        if res is not None:
+            H, meta = res
+            warped = cv2.warpPerspective(image, H, (tw, th), flags=cv2.INTER_CUBIC,
+                                         borderMode=cv2.BORDER_REPLICATE)
+            meta.update({
+                "timing_bars_detected": 0,
+                "target_size": [tw, th],
+                "homography": [[round(float(v), 6) for v in row] for row in H],
+            })
+            return warped, meta
+
+    # 3. Classic 6-dot circular fiducials
     dots = detect_fiducials(gray)
     fid_map = map_fiducials(dots, gray.shape)
     fid_map = refine_fiducials_from_expected(gray, fid_map)
@@ -357,9 +659,18 @@ def align_sheet(image: np.ndarray, target_size: Tuple[int, int],
     if len(pairs) >= 4:
         method = f"{len(pairs)}-fiducial homography (corners + derived mid dots)"
         H = estimate_homography([p[0] for p in pairs], [p[1] for p in pairs]) if len(pairs) > 4 else H0
+        skew_deg = 0.0
     else:
-        method = "full-frame fallback (fiducials incomplete)"
+        # 4. Smart deskew + proportional/canvas scaling fallback
         h, w = gray.shape
+        skew_deg = _estimate_slight_skew(gray)
+        if abs(skew_deg) > 0:
+            rot_M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), skew_deg, 1.0)
+            image = cv2.warpAffine(image, rot_M, (w, h), flags=cv2.INTER_CUBIC,
+                                   borderMode=cv2.BORDER_REPLICATE)
+            method = f"deskewed ({skew_deg:+.2f} deg) + canvas fit"
+        else:
+            method = "canvas fit (no fiducials required/matched)"
         src = order_points(np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]]))
         dst = np.array([[0, 0], [tw - 1, 0], [tw - 1, th - 1], [0, th - 1]], dtype="float32")
         H = cv2.getPerspectiveTransform(src, dst)
@@ -372,6 +683,7 @@ def align_sheet(image: np.ndarray, target_size: Tuple[int, int],
         "fiducials_used": len(pairs),
         "fiducial_centers": [[round(v, 1) for v in d["center"]] for d in dots],
         "timing_bars_detected": len(bars),
+        "skew_angle_deg": round(skew_deg, 3),
         "target_size": [tw, th],
         "homography": [[round(float(v), 6) for v in row] for row in H],
     }
@@ -382,17 +694,84 @@ def align_sheet(image: np.ndarray, target_size: Tuple[int, int],
 # 2. COLOR DROPOUT: isolate black ink with the RED channel
 # ===========================================================================
 
-def isolate_black_ink(warped: np.ndarray) -> np.ndarray:
+def _has_colored_grid(warped: np.ndarray, roi: Optional[Tuple[int, int, int, int]] = None) -> bool:
+    """Return True if the sheet/ROI uses red/pink dropout printing rather than black outlines."""
+    if warped.ndim < 3 or warped.shape[2] < 3:
+        return False
+    patch = warped
+    if roi is not None:
+        x, y, w, h = roi
+        ih, iw = warped.shape[:2]
+        x1, y1 = max(0, x), max(0, y)
+        x2, y2 = min(iw, x + w), min(ih, y + h)
+        if x2 > x1 and y2 > y1:
+            patch = warped[y1:y2, x1:x2]
+    if patch.size == 0:
+        return False
+    red = patch[:, :, 2].astype(np.int16)
+    green = patch[:, :, 1].astype(np.int16)
+    pink = np.clip(red - green, 0, 255)
+    return float(np.percentile(pink, 98)) > 30.0
+
+
+def _select_dropout_channel(warped: np.ndarray, color_dropout: str = "AUTO") -> Tuple[np.ndarray, str]:
+    """Select the optimal channel for ink isolation ('RED', 'BLUE', 'GREEN', or 'NONE')."""
+    if warped.ndim < 3 or warped.shape[2] < 3:
+        return warped if warped.ndim == 2 else warped[:, :, 0], "NONE"
+    mode = str(color_dropout or "AUTO").strip().upper()
+    if mode == "RED":
+        return warped[:, :, 2], "RED"
+    if mode == "BLUE":
+        return warped[:, :, 0], "BLUE"
+    if mode == "GREEN":
+        return warped[:, :, 1], "GREEN"
+    if mode == "NONE":
+        return cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY), "NONE"
+    # AUTO: inspect R-G and B-G colour ink dominance
+    blue = warped[:, :, 0].astype(np.int16)
+    green = warped[:, :, 1].astype(np.int16)
+    red = warped[:, :, 2].astype(np.int16)
+    if float(np.percentile(np.clip(red - green, 0, 255), 98)) > 30.0:
+        return warped[:, :, 2], "RED"
+    if float(np.percentile(np.clip(blue - green, 0, 255), 98)) > 35.0:
+        return warped[:, :, 0], "BLUE"
+    return cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY), "NONE"
+
+
+def _normalize_illumination(gray: np.ndarray) -> np.ndarray:
+    """Remove uneven scanner shadows/creases using fast background division."""
+    h, w = gray.shape[:2]
+    if h < 16 or w < 16:
+        return gray
+    # Estimate paper background on 4x downsampled image for speed & shadow immunity
+    sw, sh = max(8, w // 4), max(8, h // 4)
+    small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
+    k = max(13, int(round(min(sw, sh) * 0.045)) | 1)
+    k = min(k, 45)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    bg_small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, kernel)
+    bg_small = cv2.GaussianBlur(bg_small, (k | 1, k | 1), 0)
+    bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    norm = (gray.astype(np.float32) * 255.0) / np.maximum(bg, 40.0)
+    return np.clip(norm, 0, 255).astype(np.uint8)
+
+
+def isolate_black_ink(warped: np.ndarray, color_dropout: str = "AUTO") -> np.ndarray:
     """
-    In BGR, channel index 2 is RED. Red/pink printed grid lines and empty
-    bubble outlines are BRIGHT in this channel, so they disappear; black ink
-    stays dark and becomes white after inverted Otsu thresholding.
+    Isolate filled dark ink with illumination normalization and automatic color dropout.
+    On red/pink or blue sheets, dropout channel makes printed lines/empty outlines
+    vanish. On black-printed sheets, illumination-normalized grayscale is used.
     """
-    red_channel = cv2.split(warped)[2]
-    blurred = cv2.GaussianBlur(red_channel, (5, 5), 0)
-    _, binary = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    src, active_mode = _select_dropout_channel(warped, color_dropout)
+    norm = _normalize_illumination(src)
+    blurred = cv2.GaussianBlur(norm, (5, 5), 0)
+    _, otsu = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    if active_mode == "NONE":
+        # Preserve faint marks on black-printed sheets without eroding small strokes
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        return cv2.morphologyEx(otsu, cv2.MORPH_OPEN, kernel)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    return cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+    return cv2.morphologyEx(otsu, cv2.MORPH_OPEN, kernel)
 
 
 # ===========================================================================
@@ -409,6 +788,7 @@ class ColumnRead:
     boxes: List[Optional[Tuple[int, int, int, int]]]
     ink_score: float = 0.0
     ink_scores: Optional[List[float]] = None
+    confidence: float = 1.0
 
 
 def _refine_grid_x_bounds(warped: np.ndarray, roi: Tuple[int, int, int, int],
@@ -419,6 +799,8 @@ def _refine_grid_x_bounds(warped: np.ndarray, roi: Tuple[int, int, int, int],
     never drift off-center even if a scan is slightly stretched.
     """
     x, y, w, h = roi
+    if not _has_colored_grid(warped, roi):
+        return x, x + w
     img_h, img_w = warped.shape[:2]
     margin = 24
     sx1 = max(0, x - margin)
@@ -431,6 +813,8 @@ def _refine_grid_x_bounds(warped: np.ndarray, roi: Tuple[int, int, int, int],
     green = warped[sy1:sy2, sx1:sx2, 1].astype(np.float32)
     red = warped[sy1:sy2, sx1:sx2, 2].astype(np.float32)
     pink_ink = np.clip(red - green, 0, 255)
+    if float(np.percentile(pink_ink, 95)) < 25.0:
+        return x, x + w
 
     line_strength = np.percentile(pink_ink, 75, axis=0)
     smooth = np.convolve(line_strength, np.ones(3) / 3.0, mode="same")
@@ -462,6 +846,8 @@ def _find_column_centers(warped: np.ndarray, x: int, y: int, w: int, h: int,
     img_h, img_w = warped.shape[:2]
     if x < 0 or y < 0 or x + w > img_w or y + h > img_h or cols <= 1:
         return default_spans
+    if not _has_colored_grid(warped, (x, y, w, h)):
+        return default_spans
 
     green = warped[y:y + h, x:x + w, 1].astype(np.float32)
     red = warped[y:y + h, x:x + w, 2].astype(np.float32)
@@ -474,7 +860,7 @@ def _find_column_centers(warped: np.ndarray, x: int, y: int, w: int, h: int,
         expected = c * cell_w
         lo = max(1, int(round(expected - cell_w * 0.22)))
         hi = min(w - 1, int(round(expected + cell_w * 0.22)))
-        if hi > lo and np.max(smooth[lo:hi]) > np.median(smooth) * 1.15:
+        if hi > lo and np.max(smooth[lo:hi]) > max(20.0, np.median(smooth) * 1.25):
             peak = lo + int(np.argmax(smooth[lo:hi]))
             edges.append(float(x + peak))
         else:
@@ -485,6 +871,130 @@ def _find_column_centers(warped: np.ndarray, x: int, y: int, w: int, h: int,
     if any((xr - xl) < 0.72 * cell_w or (xr - xl) > 1.28 * cell_w for xl, xr in spans):
         return default_spans
     return spans
+
+
+def _align_black_bubble_grid(
+    gray: np.ndarray,
+    x: int, y: int, w: int, h: int,
+    rows: int, cols: int,
+) -> Tuple[List[float], List[float], float, Dict[Tuple[int, int], Tuple[float, float]]]:
+    """
+    Detect actual printed bubble circles (empty rings + filled marks) inside a
+    black-printed ROI and snap column/row centers to the physical bubble lattice.
+    Returns (col_centers, row_centers, bubble_radius, per_cell_centers).
+    """
+    cell_w = w / float(max(cols, 1))
+    cell_h = h / float(max(rows, 1))
+    col_centers = [x + (c + 0.5) * cell_w for c in range(cols)]
+    row_centers = [y + (r + 0.5) * cell_h for r in range(rows)]
+    est_r = 0.35 * min(cell_w, cell_h)
+
+    ih, iw = gray.shape[:2]
+    x1, y1 = max(0, x), max(0, y)
+    x2, y2 = min(iw, x + w), min(ih, y + h)
+    if x2 - x1 < 8 or y2 - y1 < 8 or rows <= 0 or cols <= 0:
+        return col_centers, row_centers, est_r, {}
+
+    patch = gray[y1:y2, x1:x2]
+    blur = cv2.GaussianBlur(patch, (3, 3), 0)
+    block = max(11, int(round(min(cell_w, cell_h) * 0.8)) | 1)
+    bw = cv2.adaptiveThreshold(blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                               cv2.THRESH_BINARY_INV, block, 8)
+    contours, _ = cv2.findContours(bw, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+
+    min_d = max(6.0, 0.28 * min(cell_w, cell_h))
+    max_d = max(min_d + 4.0, 0.94 * min(cell_w, cell_h))
+    detected: List[Tuple[float, float, float]] = []
+
+    for cnt in contours:
+        bx, by, bw_, bh_ = cv2.boundingRect(cnt)
+        if not (min_d <= bw_ <= max_d and min_d <= bh_ <= max_d):
+            continue
+        aspect = bw_ / float(max(bh_, 1))
+        if not (0.72 <= aspect <= 1.38):
+            continue
+        hull = cv2.convexHull(cnt)
+        area = float(cv2.contourArea(hull))
+        peri = float(cv2.arcLength(hull, True))
+        circ = (4.0 * np.pi * area / (peri * peri)) if peri > 0 else 0.0
+        if circ < 0.62:
+            continue
+        # Center of bounding box / enclosing circle is stable for both rings and filled circles
+        cx = x1 + bx + bw_ / 2.0
+        cy = y1 + by + bh_ / 2.0
+        r = (bw_ + bh_) / 4.0
+        detected.append((cx, cy, r))
+
+    # Deduplicate overlapping inner/outer ring contours (keep largest radius per center)
+    detected.sort(key=lambda d: -d[2])
+    unique: List[Tuple[float, float, float]] = []
+    min_sep = max(4.0, 0.45 * min(cell_w, cell_h))
+    for cx, cy, r in detected:
+        if all(np.hypot(cx - ux, cy - uy) >= min_sep for ux, uy, _ in unique):
+            unique.append((cx, cy, r))
+
+    if len(unique) < max(3, min(rows * cols, 4)):
+        return col_centers, row_centers, est_r, {}
+
+    med_r = float(np.median([u[2] for u in unique]))
+    # Keep only bubbles near median radius so stray text digits are excluded
+    filtered = [(cx, cy, r) for (cx, cy, r) in unique if 0.68 * med_r <= r <= 1.38 * med_r]
+    if len(filtered) >= max(3, min(rows * cols, 4)):
+        unique = filtered
+        med_r = float(np.median([u[2] for u in unique]))
+
+    # Snap each column center and row center from matched bubbles
+    col_buckets: List[List[float]] = [[] for _ in range(cols)]
+    row_buckets: List[List[float]] = [[] for _ in range(rows)]
+    cell_map: Dict[Tuple[int, int], Tuple[float, float]] = {}
+
+    for cx, cy, _r in unique:
+        c_idx = int(round((cx - x) / cell_w - 0.5))
+        r_idx = int(round((cy - y) / cell_h - 0.5))
+        if 0 <= c_idx < cols and abs(cx - col_centers[c_idx]) <= 0.40 * cell_w:
+            col_buckets[c_idx].append(cx)
+        if 0 <= r_idx < rows and abs(cy - row_centers[r_idx]) <= 0.40 * cell_h:
+            row_buckets[r_idx].append(cy)
+        if (0 <= c_idx < cols and 0 <= r_idx < rows and
+                abs(cx - col_centers[c_idx]) <= 0.32 * cell_w and
+                abs(cy - row_centers[r_idx]) <= 0.32 * cell_h):
+            cell_map[(r_idx, c_idx)] = (cx, cy)
+
+    # Regularized center refinement (fit linear lattice if >= 2 tracks have data, else median)
+    def _fit_axis(buckets: List[List[float]], nominal: List[float], count: int, step: float) -> List[float]:
+        if count <= 1:
+            if buckets and buckets[0]:
+                med = float(np.median(buckets[0]))
+                if abs(med - nominal[0]) <= 0.30 * step:
+                    return [med]
+            return nominal
+        pts_idx = []
+        pts_val = []
+        for idx, b in enumerate(buckets):
+            if b:
+                med = float(np.median(b))
+                if abs(med - nominal[idx]) <= 0.35 * step:
+                    pts_idx.append(float(idx))
+                    pts_val.append(med)
+        if len(pts_idx) >= max(2, count // 2):
+            slope, intercept = np.polyfit(np.array(pts_idx), np.array(pts_val), 1)
+            if 0.85 * step <= slope <= 1.15 * step:
+                fitted = [float(intercept + slope * i) for i in range(count)]
+                # Blend bucket medians gently when plenty of samples support a slot
+                out = []
+                for i in range(count):
+                    if len(buckets[i]) >= 3:
+                        med = float(np.median(buckets[i]))
+                        if abs(med - fitted[i]) <= 0.15 * step:
+                            out.append(0.5 * med + 0.5 * fitted[i])
+                            continue
+                    out.append(fitted[i])
+                return out
+        return nominal
+
+    snapped_cols = _fit_axis(col_buckets, col_centers, cols, cell_w)
+    snapped_rows = _fit_axis(row_buckets, row_centers, rows, cell_h)
+    return snapped_cols, snapped_rows, med_r, cell_map
 
 
 def _find_row_centers(binary: np.ndarray, warped: Optional[np.ndarray],
@@ -572,7 +1082,8 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
                      calibration: bool = False,
                      warped: Optional[np.ndarray] = None,
                      partial_ink_min: float = PARTIAL_INK_MIN,
-                     multi_bubble_mode: str = MULTI_BUBBLE_MODE) -> Dict[str, Any]:
+                     multi_bubble_mode: str = MULTI_BUBBLE_MODE,
+                     color_dropout: str = "AUTO") -> Dict[str, Any]:
     """
     Read one bubble grid:
       - orientation == 'vertical': physical cols are items (e.g. Roll No digits),
@@ -583,38 +1094,100 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
     """
     is_horizontal = (spec.orientation == "horizontal")
     x, y, w, h = spec.roi or (0, 0, 0, 0)
-    # Only snap X bounds on vertical digit grids that have printed outer borders;
+    if spec.rows <= 0 or spec.cols <= 0 or w <= 0 or h <= 0:
+        return {
+            "key": spec.key,
+            "name": spec.name,
+            "field_type": spec.field_type,
+            "omr_value": "",
+            "status": "REVIEW_NEEDED",
+            "confidence": 0.0,
+            "columns": [],
+        }
+    eff_fill_threshold = (spec.fill_threshold
+                          if spec.fill_threshold is not None else fill_threshold)
+    eff_partial_threshold = min(partial_threshold, eff_fill_threshold * 0.65)
+
+    dropout_mode = str(color_dropout or "AUTO").upper()
+    colored_grid = (dropout_mode == "RED") or (
+        dropout_mode == "AUTO" and warped is not None and _has_colored_grid(warped, (x, y, w, h))
+    )
+
+    # Only snap X bounds on vertical digit grids that have printed red/pink outer borders;
     # horizontal MCQ ROIs start after the question numbers, where snapping left
     # would grab the outer border around '1.-30.' and shift C into D.
-    if not is_horizontal and warped is not None and w > 0 and h > 0:
+    if colored_grid and not is_horizontal and warped is not None and w > 0 and h > 0:
         x1_grid, x2_grid = _refine_grid_x_bounds(warped, (x, y, w, h), spec.cols)
         x = x1_grid
         w = x2_grid - x1_grid
 
-    row_spans = _find_row_centers(binary, warped, x, y, w, h,
-                                  spec.rows, spec.cols)
+    gray_img: Optional[np.ndarray] = None
+    if warped is not None:
+        gray_img = (cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
+                    if warped.ndim >= 3 else warped)
+
+    cell_center_map: Dict[Tuple[int, int], Tuple[float, float]] = {}
+    bubble_r = 0.35 * min(w / float(max(spec.cols, 1)), h / float(max(spec.rows, 1)))
+
+    if not colored_grid and gray_img is not None and w > 0 and h > 0 and spec.local_alignment:
+        col_centers, row_centers, bubble_r, cell_center_map = _align_black_bubble_grid(
+            gray_img, x, y, w, h, spec.rows, spec.cols)
+        cell_w_est = w / float(max(spec.cols, 1))
+        cell_h_est = h / float(max(spec.rows, 1))
+        col_spans = [(cx - cell_w_est * 0.5, cx + cell_w_est * 0.5) for cx in col_centers]
+        row_spans = [(cy - cell_h_est * 0.5, cy + cell_h_est * 0.5) for cy in row_centers]
+    else:
+        row_spans = _find_row_centers(binary, warped, x, y, w, h,
+                                      spec.rows, spec.cols)
+        if colored_grid and not is_horizontal and warped is not None and w > 0 and h > 0:
+            col_spans = _find_column_centers(warped, x, y, w, h, spec.cols)
+        else:
+            col_spans = [(x + c * (w / float(max(spec.cols, 1))),
+                          x + (c + 1) * (w / float(max(spec.cols, 1))))
+                         for c in range(spec.cols)]
+
     cv2.rectangle(debug,
-                  (x, int(row_spans[0][0])),
-                  (x + w, int(row_spans[-1][1])),
+                  (x, int(round(row_spans[0][0]))),
+                  (x + w, int(round(row_spans[-1][1]))),
                   (255, 140, 0), 1)
     cv2.putText(debug, spec.key, (x, max(0, y - 6)), cv2.FONT_HERSHEY_SIMPLEX,
                 0.45, (255, 140, 0), 1, cv2.LINE_AA)
 
-    if not is_horizontal and warped is not None and w > 0 and h > 0:
-        col_spans = _find_column_centers(warped, x, y, w, h, spec.cols)
-    else:
-        col_spans = [(x + c * (w / float(spec.cols)), x + (c + 1) * (w / float(spec.cols)))
-                     for c in range(spec.cols)]
     columns: List[ColumnRead] = []
     ink_source: Optional[np.ndarray] = None
+    roi_bg_white = 245.0
+    roi_ink_dark = 40.0
     if warped is not None:
-        ink_source = cv2.GaussianBlur(cv2.split(warped)[2], (5, 5), 0)
+        if colored_grid and warped.ndim >= 3:
+            ink_source = cv2.GaussianBlur(warped[:, :, 2], (5, 5), 0)
+        elif gray_img is not None:
+            ink_source = cv2.GaussianBlur(gray_img, (3, 3), 0)
+            ih, iw = gray_img.shape[:2]
+            rx1, ry1 = max(0, x), max(0, y)
+            rx2, ry2 = min(iw, x + w), min(ih, y + h)
+            if rx2 > rx1 and ry2 > ry1:
+                roi_patch = ink_source[ry1:ry2, rx1:rx2]
+                roi_bg_white = float(np.percentile(roi_patch, 88))
+                roi_ink_dark = min(90.0, float(np.percentile(roi_patch, 3)))
 
     num_items = spec.rows if is_horizontal else spec.cols
     num_options = spec.cols if is_horizontal else spec.rows
-    labels = spec.choices if len(spec.choices) >= num_options else (
-        "ABCD"[:num_options] if num_options <= 4 else DIGITS[:num_options]
-    )
+    if spec.option_labels and len(spec.option_labels) >= num_options:
+        labels: Sequence[str] = spec.option_labels[:num_options]
+    elif len(spec.choices) >= num_options:
+        labels = list(spec.choices[:num_options])
+    else:
+        labels = list("ABCD"[:num_options] if num_options <= 4 else DIGITS[:num_options])
+
+    # Pre-build circular core mask when using black-outline bubble core sampling
+    mask_cache: Dict[int, np.ndarray] = {}
+
+    def _circle_mask(rad: int) -> np.ndarray:
+        if rad not in mask_cache:
+            d = 2 * rad + 1
+            yy, xx = np.ogrid[:d, :d]
+            mask_cache[rad] = ((xx - rad) ** 2 + (yy - rad) ** 2) <= (rad * rad)
+        return mask_cache[rad]
 
     for item_idx in range(num_items):
         field_multi = spec.multi_bubble_allowed
@@ -645,38 +1218,78 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
             col_w = col_x2 - col_x1
             row_top, row_bottom = row_spans[r_idx]
             row_h = row_bottom - row_top
-            pad_x = CELL_PAD * 0.5
-            pad_y = CELL_PAD
-            x1 = int(round(col_x1 + col_w * pad_x))
-            y1 = int(round(row_top + row_h * pad_y))
-            x2 = int(round(col_x2 - col_w * pad_x))
-            y2 = int(round(row_bottom - row_h * pad_y))
-            cell = binary[y1:y2, x1:x2]
-            ratio = float(cv2.countNonZero(cell)) / float(cell.size) if cell.size else 0.0
-            ratios.append(ratio)
-            touch = False
-            if c_idx > 0 and cell.size:
-                count, _labels, stats, _centres = cv2.connectedComponentsWithStats(
-                    cell, 8)
-                if count > 1:
-                    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-                    touch = stats[largest, cv2.CC_STAT_LEFT] <= 2
-            left_touch.append(touch)
-            if ink_source is not None and cell.size:
-                ink_scores.append(
-                    float(np.mean(255 - ink_source[y1:y2, x1:x2])) / 255.0)
+
+            if not colored_grid and gray_img is not None:
+                # Black-outline bubble mode: sample strict inner circular core so the
+                # printed empty ring never inflates fill ratios.
+                cx, cy = cell_center_map.get(
+                    (r_idx, c_idx),
+                    ((col_x1 + col_x2) * 0.5, (row_top + row_bottom) * 0.5),
+                )
+                r_core = max(3, int(round(min(bubble_r * 0.60,
+                                              min(col_w, row_h) * 0.30))))
+                ih, iw = binary.shape[:2]
+                x1 = max(0, int(round(cx)) - r_core)
+                y1 = max(0, int(round(cy)) - r_core)
+                x2 = min(iw, int(round(cx)) + r_core + 1)
+                y2 = min(ih, int(round(cy)) + r_core + 1)
+                if x2 > x1 and y2 > y1:
+                    cmask = _circle_mask(r_core)[:y2 - y1, :x2 - x1]
+                    bin_patch = binary[y1:y2, x1:x2]
+                    masked_bin = bin_patch[cmask]
+                    ratio = (float(np.count_nonzero(masked_bin)) / float(masked_bin.size)
+                             if masked_bin.size else 0.0)
+                    if ink_source is not None:
+                        gray_patch = ink_source[y1:y2, x1:x2][cmask].astype(np.float32)
+                        denom = max(roi_bg_white - roi_ink_dark, 45.0)
+                        norm_ink = np.clip((roi_bg_white - gray_patch) / denom, 0.0, 1.0)
+                        ink_val = float(np.mean(norm_ink)) if norm_ink.size else ratio
+                        # Blend local binary & normalized darkness for resilience on faint marks
+                        ratio = max(ratio, float(np.mean(norm_ink > 0.42)) if norm_ink.size else ratio)
+                    else:
+                        ink_val = ratio
+                else:
+                    ratio, ink_val = 0.0, 0.0
+                ratios.append(ratio)
+                ink_scores.append(ink_val)
+                left_touch.append(False)
+                boxes.append((x1, y1, x2, y2))
             else:
-                ink_scores.append(ratio)
-            boxes.append((x1, y1, x2, y2))
-            if calibration:
-                cv2.rectangle(debug, (x1, y1), (x2, y2), (90, 90, 90), 1)
-                cv2.putText(debug, labels[opt_idx], (x2 + 1, y1 + 8),
+                pad_x = CELL_PAD * 0.5
+                pad_y = CELL_PAD
+                ih, iw = binary.shape[:2]
+                x1 = max(0, int(round(col_x1 + col_w * pad_x)))
+                y1 = max(0, int(round(row_top + row_h * pad_y)))
+                x2 = min(iw, int(round(col_x2 - col_w * pad_x)))
+                y2 = min(ih, int(round(row_bottom - row_h * pad_y)))
+                cell = binary[y1:y2, x1:x2]
+                ratio = float(cv2.countNonZero(cell)) / float(cell.size) if cell.size else 0.0
+                ratios.append(ratio)
+                touch = False
+                if c_idx > 0 and cell.size:
+                    count, _labels, stats, _centres = cv2.connectedComponentsWithStats(
+                        cell, 8)
+                    if count > 1:
+                        largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+                        touch = stats[largest, cv2.CC_STAT_LEFT] <= 2
+                left_touch.append(touch)
+                if ink_source is not None and cell.size:
+                    ink_scores.append(
+                        float(np.mean(255 - ink_source[y1:y2, x1:x2])) / 255.0)
+                else:
+                    ink_scores.append(ratio)
+                boxes.append((x1, y1, x2, y2))
+
+            if calibration and boxes[-1] is not None:
+                bx1, by1, bx2, by2 = boxes[-1]  # type: ignore[misc]
+                cv2.rectangle(debug, (bx1, by1), (bx2, by2), (90, 90, 90), 1)
+                cv2.putText(debug, labels[opt_idx], (bx2 + 1, by1 + 8),
                             cv2.FONT_HERSHEY_PLAIN, 0.7, (180, 180, 180), 1)
 
-        above = [i for i, r in enumerate(ratios) if r > fill_threshold]
+        above = [i for i, r in enumerate(ratios) if r > eff_fill_threshold]
         best = int(np.argmax(ratios))
         candidate = labels[best]
-        item_label = (f"Q{spec.start_question + item_idx}"
+        item_label = (f"{spec.item_prefix}{spec.start_question + item_idx}"
                       if is_horizontal else f"col {item_idx + 1}")
         detail = ", ".join(
             f"{labels[i]}:{r:.2f}" for i, r in enumerate(ratios) if r > 0.05
@@ -718,7 +1331,7 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
             if column_mode == "unique":
                 status, digit, chosen = "REVIEW_NEEDED_MULTIPLE", None, best
                 flags.append(f"{spec.key}[{item_label}]: multiple bubbles above "
-                             f"{fill_threshold:.2f} ({detail})")
+                             f"{eff_fill_threshold:.2f} ({detail})")
                 for i in above:
                     _box(i, (0, 0, 255))
             else:
@@ -741,7 +1354,7 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
                     _box(chosen, (0, 220, 0))
         else:
             ratio_cands = [i for i in range(num_options)
-                           if ratios[i] >= partial_threshold]
+                           if ratios[i] >= eff_partial_threshold]
             preferred = _prefer_non_bleed(ratio_cands, ratios)
             ratio_swapped = preferred is not None and preferred != best
             if ratio_swapped:
@@ -756,7 +1369,7 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
             bleed_runner = any(
                 left_touch[i] and ratios[i] >= 0.80 * ratios[best]
                 for i in range(num_options) if i != best)
-            is_partial = (ratios[best] >= partial_threshold and
+            is_partial = (ratios[best] >= eff_partial_threshold and
                           (ratio_swapped or bleed_runner or
                            ratios[best] >= dominance * max(runner_up, 1e-6)))
             ink_runner = max((v for i, v in enumerate(ink_scores) if i != ink_best),
@@ -779,7 +1392,7 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
             else:
                 status, digit, chosen = "REVIEW_NEEDED_NO_MARK", "#", best
                 flags.append(f"{spec.key}[{item_label}]: no bubble above "
-                             f"{fill_threshold:.2f} (max {ratios[best]:.2f}, "
+                             f"{eff_fill_threshold:.2f} (max {ratios[best]:.2f}, "
                              f"runner-up {runner_up:.2f}, ink "
                              f"{ink_scores[ink_best]:.2f}/{ink_runner:.2f})")
                 if is_horizontal:
@@ -791,6 +1404,14 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
                     cv2.rectangle(debug, (int(round(col_x1)), y),
                                   (int(round(col_x2)), y + h), (0, 0, 255), 2)
 
+        chosen_ratio = ratios[chosen]
+        other_max = max((r for i, r in enumerate(ratios) if i != chosen), default=0.0)
+        if status.startswith("ACCEPTED"):
+            margin = max(0.0, chosen_ratio - other_max)
+            item_conf = float(np.clip(0.45 + 0.55 * (margin / max(eff_fill_threshold, 0.25)), 0.0, 1.0))
+        else:
+            item_conf = 0.0
+
         columns.append(ColumnRead(
             digit=digit,
             candidate_digit=candidate,
@@ -800,19 +1421,29 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
             boxes=boxes,
             ink_score=round(ink_scores[chosen], 4),
             ink_scores=[round(v, 4) for v in ink_scores],
+            confidence=round(item_conf, 3),
         ))
 
     omr_value = "".join(c.digit if c.digit is not None else "?" for c in columns)
     grid_ok = all(c.status.startswith("ACCEPTED") for c in columns)
+    avg_conf = round(float(np.mean([c.confidence for c in columns])), 3) if columns else 1.0
     answers_map: Optional[Dict[str, Optional[str]]] = (
+        {f"{spec.item_prefix}{spec.start_question + idx}": c.digit
+         for idx, c in enumerate(columns)}
+        if (is_horizontal and spec.field_type == "mcq") else None
+    )
+    # Also map bare numeric question keys for backward compatibility on MCQ blocks
+    answers_num_map: Optional[Dict[str, Optional[str]]] = (
         {str(spec.start_question + idx): c.digit for idx, c in enumerate(columns)}
-        if is_horizontal else None
+        if (is_horizontal and spec.field_type == "mcq") else None
     )
     record: Dict[str, Any] = {
         "key": spec.key,
         "name": spec.name,
+        "field_type": spec.field_type,
         "omr_value": omr_value,
         "status": "OK" if grid_ok else "REVIEW_NEEDED",
+        "confidence": avg_conf,
         "columns": [
             {
                 "question" if is_horizontal else "col": (
@@ -822,6 +1453,7 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
                 "candidate_digit": c.candidate_digit,
                 "fill_ratio": c.fill_ratio,
                 "ink_score": c.ink_score,
+                "confidence": c.confidence,
                 "status": c.status,
                 "ratios": c.ratios,
                 "ink_scores": c.ink_scores,
@@ -829,8 +1461,9 @@ def read_bubble_grid(binary: np.ndarray, spec: FieldSpec, debug: np.ndarray,
             for idx, c in enumerate(columns)
         ],
     }
-    if answers_map is not None:
-        record["answers"] = answers_map
+    if answers_num_map is not None:
+        record["answers"] = answers_num_map
+        record["prefixed_answers"] = answers_map
     return record
 
 
@@ -1047,13 +1680,19 @@ def _decode_code128_from_image(gray_horizontal: np.ndarray) -> Optional[str]:
 
 def decode_barcode(warped: np.ndarray, roi: Tuple[int, int, int, int],
                    debug: np.ndarray) -> Dict[str, Any]:
+    ih, iw = warped.shape[:2]
     x, y, w, h = roi
-    crop = warped[y:y + h, x:x + w]
-    if crop.size == 0:
+    x1 = max(0, min(iw, int(x)))
+    y1 = max(0, min(ih, int(y)))
+    x2 = max(0, min(iw, int(x + w)))
+    y2 = max(0, min(ih, int(y + h)))
+    x, y, w, h = x1, y1, x2 - x1, y2 - y1
+    crop = warped[y1:y2, x1:x2]
+    if crop.size == 0 or w < 8 or h < 8:
         return {"value": None, "status": "UNREADABLE", "reason": "empty ROI"}
 
-    red_crop = crop[:, :, 2]
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    red_crop = crop[:, :, 2] if crop.ndim >= 3 else crop
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim >= 3 else crop
 
     # First check QR / 2D codes directly on unrotated gray crop
     try:
@@ -1070,11 +1709,14 @@ def decode_barcode(warped: np.ndarray, roi: Tuple[int, int, int, int],
 
     localized = _locate_barcode_band(red_crop)
     _, otsu = cv2.threshold(localized, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    _, gray_otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
 
     variants: List[Tuple[str, np.ndarray]] = [("gray_raw", gray)]
-    for name, source in (("localized", localized), ("otsu", otsu), ("gray", gray)):
+    for name, source in (("localized", localized), ("otsu", otsu),
+                         ("gray", gray), ("gray_otsu", gray_otsu)):
         scaled = cv2.resize(source, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
         for rotation, rotated in (
+            ("0", scaled),
             ("cw", cv2.rotate(scaled, cv2.ROTATE_90_CLOCKWISE)),
             ("ccw", cv2.rotate(scaled, cv2.ROTATE_90_COUNTERCLOCKWISE)),
         ):
@@ -1194,10 +1836,13 @@ class DigitOCR:
     def available(self) -> bool:
         return self.reader is not None
 
-    def _raw_predictions(self, image: np.ndarray) -> List[Tuple[str, float]]:
+    def _raw_predictions(self, image: np.ndarray,
+                         digits_only: bool = True) -> List[Tuple[str, float]]:
         if self.backend == "easyocr":
-            results = self.reader.readtext(image, detail=1,
-                                           allowlist=list(DIGITS), paragraph=False)
+            kwargs: Dict[str, Any] = {"detail": 1, "paragraph": False}
+            if digits_only:
+                kwargs["allowlist"] = DIGITS
+            results = self.reader.readtext(image, **kwargs)
             return [(str(text), float(conf)) for _, text, conf in results]
         try:
             results = self.reader.predict(image)
@@ -1216,7 +1861,7 @@ class DigitOCR:
                         continue
         return out
 
-    def read(self, crop: np.ndarray) -> Dict[str, Any]:
+    def read(self, crop: np.ndarray, digits_only: bool = True) -> Dict[str, Any]:
         if not self.available:
             return {"value": "", "confidence": 0.0, "status": "UNAVAILABLE",
                     "note": self.error}
@@ -1226,21 +1871,34 @@ class DigitOCR:
         up = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
         if up.ndim == 2:
             up = cv2.cvtColor(up, cv2.COLOR_GRAY2BGR)
-        gray = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
-        _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-        variants = [up, cv2.cvtColor(bw, cv2.COLOR_GRAY2BGR)]
+        up_pad = cv2.copyMakeBorder(up, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        gray = cv2.cvtColor(up_pad, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+        _, bw = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        variants = [
+            up_pad,
+            cv2.cvtColor(bw, cv2.COLOR_GRAY2BGR),
+            cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR),
+        ]
 
         for variant in variants:
             try:
-                preds = [(t, c) for t, c in self._raw_predictions(variant)
-                         if "".join(ch for ch in t if ch in DIGITS)]
+                raw_preds = self._raw_predictions(variant, digits_only=digits_only)
+                if digits_only:
+                    preds = [(t, c) for t, c in raw_preds
+                             if "".join(ch for ch in t if ch in DIGITS)]
+                else:
+                    preds = [(t.strip(), c) for t, c in raw_preds if t.strip()]
             except Exception as exc:
                 return {"value": "", "confidence": 0.0, "status": "ERROR",
                         "note": str(exc)}
             if preds:
-                digits = "".join("".join(ch for ch in t if ch in DIGITS) for t, _ in preds)
+                if digits_only:
+                    value = "".join("".join(ch for ch in t if ch in DIGITS) for t, _ in preds)
+                else:
+                    value = " ".join(t for t, _ in preds).strip()
                 confidence = round(float(np.mean([c for _, c in preds])), 4)
-                return {"value": digits, "confidence": confidence, "status": "OK"}
+                return {"value": value, "confidence": confidence, "status": "OK"}
         return {"value": "", "confidence": 0.0, "status": "NO_TEXT"}
 
 
@@ -1248,17 +1906,22 @@ def run_ocr(ocr_source: np.ndarray, specs: Sequence[FieldSpec], ocr: DigitOCR,
             debug: np.ndarray) -> Dict[str, Dict[str, Any]]:
     """OCR every field that has a hw_roi (printed / handwritten entry boxes)."""
     output: Dict[str, Dict[str, Any]] = {}
+    ih, iw = ocr_source.shape[:2]
     for spec in specs:
         if not spec.hw_roi:
             continue
         x, y, w, h = spec.hw_roi
-        crop = ocr_source[y:y + h, x:x + w]
-        result = ocr.read(crop)
+        x1 = max(0, min(iw, int(x)))
+        y1 = max(0, min(ih, int(y)))
+        x2 = max(0, min(iw, int(x + w)))
+        y2 = max(0, min(ih, int(y + h)))
+        crop = ocr_source[y1:y2, x1:x2]
+        result = ocr.read(crop, digits_only=spec.digits_only)
         output[spec.key] = result
         colour = (0, 220, 0) if result["status"] == "OK" else (255, 140, 0)
-        cv2.rectangle(debug, (x, y), (x + w, y + h), colour, 1)
+        cv2.rectangle(debug, (x1, y1), (x2, y2), colour, 1)
         label = f"OCR {spec.key}: {result['value'] or result['status']}"
-        cv2.putText(debug, label, (x, max(0, y - 5)), cv2.FONT_HERSHEY_SIMPLEX,
+        cv2.putText(debug, label, (x1, max(0, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX,
                     0.42, colour, 1, cv2.LINE_AA)
     return output
 
@@ -1309,146 +1972,406 @@ def parse_field_multi_setting(value: Any) -> Optional[Any]:
     return None
 
 
-def load_template(path: str, target_size: Tuple[int, int]
-                  ) -> Tuple[List[FieldSpec], Tuple[int, int, int, int], str]:
-    """Load designer JSON with (x1,y1,x2,y2) ROIs and scale to target canvas."""
+def _parse_valid_digits(digits: Any, num_opts: int, choices: Sequence[str],
+                       num_items: int) -> Optional[List[Set[int]]]:
+    """Parse per-column or field-wide valid option restrictions."""
+    if not digits:
+        return None
+    if isinstance(digits, str):
+        raw = digits.strip()
+        if not raw or raw.lower() in ("all", "*", "abcd", "abcde"):
+            return None
+        if ";" in raw:
+            entries: Sequence[Any] = [p.strip() for p in raw.split(";")]
+        else:
+            # Comma-separated token list: if it lists option labels (e.g. "A,B,C,D"
+            # or "1,2,3,4,5" for a 5-opt or 5-col grid), don't truncate other cols.
+            tokens = [t.strip() for t in raw.split(",") if t.strip()]
+            if len(tokens) > 1 and all(len(t) <= 2 for t in tokens):
+                if len(tokens) >= num_opts:
+                    return None
+                if num_items > 1 and len(tokens) == num_items:
+                    # Common designer shorthand where column labels were entered
+                    return None
+            entries = [raw] * max(1, num_items)
+    elif isinstance(digits, (list, tuple)):
+        entries = digits
+    else:
+        return None
+
+    parsed: List[Set[int]] = []
+    all_opts = set(range(num_opts))
+    choice_list = list(choices)
+    for entry in entries:
+        token = entry if isinstance(entry, str) else "".join(map(str, entry))
+        token = token.strip().lower()
+        if token in ("all", "*", "", "abcd", "abcde"):
+            parsed.append(all_opts)
+        else:
+            idx_set: Set[int] = set()
+            for ch in token.upper():
+                if ch in choice_list:
+                    idx_set.add(choice_list.index(ch))
+                elif ch.isdigit() and int(ch) < num_opts:
+                    idx_set.add(int(ch))
+            parsed.append(idx_set if idx_set else all_opts)
+    return parsed
+
+
+def _unique_key(name: str, used_keys: Set[str]) -> str:
+    key = _key_from_name(name)
+    if not key:
+        base = "".join(ch if ch.isalnum() else "_" for ch in str(name).lower()).strip("_")
+        key = base or "field"
+    if key in used_keys:
+        suffix = 2
+        while f"{key}_{suffix}" in used_keys:
+            suffix += 1
+        key = f"{key}_{suffix}"
+    used_keys.add(key)
+    return key
+
+
+def load_template_config(
+    path: str,
+    target_size: Optional[Tuple[int, int]] = None,
+) -> TemplateConfig:
+    """
+    Load any supported OMR template JSON (GUI/Designer schema, Pro schemaVersion 1.0,
+    or legacy bubble_grids schema) and normalize to a TemplateConfig.
+    When target_size is None, preserves the template's native canvas dimensions.
+    """
     with open(path, "r", encoding="utf-8") as fh:
         tpl = json.load(fh)
-    tw, th = target_size
-    sw, sh = tpl.get("canvas", [800, 1800])[:2]
-    sx, sy = tw / float(sw), th / float(sh)
 
-    def convert(roi: Optional[Sequence[int]]) -> Optional[Tuple[int, int, int, int]]:
+    if "referenceWidth" in tpl and "referenceHeight" in tpl:
+        sw = float(tpl["referenceWidth"] or TARGET_SIZE[0])
+        sh = float(tpl["referenceHeight"] or TARGET_SIZE[1])
+    elif "page_size" in tpl and isinstance(tpl["page_size"], dict):
+        sw = float(tpl["page_size"].get("width") or TARGET_SIZE[0])
+        sh = float(tpl["page_size"].get("height") or TARGET_SIZE[1])
+    else:
+        c = tpl.get("canvas") or list(TARGET_SIZE)
+        sw = float(c[0] or TARGET_SIZE[0])
+        sh = float(c[1] or TARGET_SIZE[1])
+
+    if target_size is None:
+        tw, th = max(1, int(round(sw))), max(1, int(round(sh)))
+    else:
+        tw, th = int(target_size[0]), int(target_size[1])
+    sx, sy = tw / sw, th / sh
+
+    def convert_corners(roi: Optional[Sequence[Any]]) -> Optional[Tuple[int, int, int, int]]:
         if not roi or len(roi) != 4:
             return None
         x1, y1, x2, y2 = [float(v) for v in roi]
         return (int(round(x1 * sx)), int(round(y1 * sy)),
-                int(round((x2 - x1) * sx)), int(round((y2 - y1) * sy)))
+                max(1, int(round((x2 - x1) * sx))), max(1, int(round((y2 - y1) * sy))))
+
+    def convert_xywh(x: float, y: float, w: float, h: float) -> Tuple[int, int, int, int]:
+        return (int(round(x * sx)), int(round(y * sy)),
+                max(1, int(round(w * sx))), max(1, int(round(h * sy))))
 
     fields: List[FieldSpec] = []
     used_keys: Set[str] = set()
     auto_q_cursor = 1
+    barcode_roi: Optional[Tuple[int, int, int, int]] = None
 
-    for item in tpl.get("fields", []):
-        name = item.get("name", "")
-        key = _key_from_name(name)
-        if not key:
-            base = "".join(ch if ch.isalnum() else "_" for ch in name.lower()).strip("_")
-            key = base or "field"
-        if key in used_keys:
-            suffix = 2
-            while f"{key}_{suffix}" in used_keys:
-                suffix += 1
-            key = f"{key}_{suffix}"
-        used_keys.add(key)
+    # ------------------------------------------------------------------
+    # Schema A: Pro schemaVersion 1.0 (gndu_omr_1.json)
+    # ------------------------------------------------------------------
+    is_v1_schema = ("schemaVersion" in tpl) or any(
+        isinstance(f, dict) and "x" in f and "width" in f and "columns" in f
+        for f in (tpl.get("fields") or [])
+    )
+    # ------------------------------------------------------------------
+    # Schema B: Legacy merged schema (sample_template_2.json)
+    # ------------------------------------------------------------------
+    is_merged_schema = ("bubble_grids" in tpl or "bubble_grid" in tpl) and not tpl.get("fields")
 
-        scaled_roi = convert(item.get("omr_roi"))
-        raw_cols = int(item.get("cols", 0))
-        raw_rows = int(item.get("rows", 10))
-        orientation = str(item.get("orientation", "")).strip().lower()
+    if is_v1_schema:
+        for item in tpl.get("fields", []):
+            if not item.get("enabled", True):
+                continue
+            name = str(item.get("name", "") or "Field")
+            key = _unique_key(name, used_keys)
+            ftype_raw = str(item.get("type", "BUBBLE_GRID")).strip().upper()
+            roi = convert_xywh(float(item.get("x", 0)), float(item.get("y", 0)),
+                               float(item.get("width", 0)), float(item.get("height", 0)))
 
-        # Detect tall vertical MCQ blocks where GUI designer set cols=30, rows=4
-        is_mcq_name = ("mcq" in name.lower() or "question" in name.lower()) and "booklet" not in name.lower()
-        raw_vd = str(item.get("valid_digits", "") or "")
-        vd_has_letters = any(ch.isalpha() for ch in raw_vd)
-        vd_is_numeric = bool(raw_vd.strip()) and not vd_has_letters and any(ch.isdigit() for ch in raw_vd)
-        if not orientation:
-            # Numeric-only allowed digits (e.g. "1,2,3,4,5") indicate a digit
-            # grid, not an MCQ letter grid - keep it vertical.
-            if vd_is_numeric and not is_mcq_name:
-                orientation = "vertical"
-            elif scaled_roi and scaled_roi[3] > scaled_roi[2] and raw_cols > raw_rows and raw_rows <= 6:
-                orientation = "horizontal"
-            elif is_mcq_name and raw_cols > raw_rows:
-                orientation = "horizontal"
+            if ftype_raw == "BARCODE":
+                barcode_roi = roi
+                continue
+            if ftype_raw in ("PRINTED_TEXT", "PRINTED", "HANDWRITTEN", "OCR"):
+                fields.append(FieldSpec(
+                    key=key, name=name, roi=None, cols=0, hw_roi=roi,
+                    rows=int(item.get("rows", 1) or 1),
+                    is_printed=(ftype_raw in ("PRINTED_TEXT", "PRINTED")),
+                    field_type="printed" if ftype_raw in ("PRINTED_TEXT", "PRINTED") else "handwritten",
+                ))
+                continue
+
+            phys_rows = max(1, int(item.get("rows", 10) or 10))
+            phys_cols = max(1, int(item.get("columns", item.get("cols", 1)) or 1))
+            orient = str(item.get("orientation", "VERTICAL")).strip().lower()
+            if orient not in ("horizontal", "vertical"):
+                orient = "horizontal" if ftype_raw == "MCQ" else "vertical"
+
+            raw_labels = [str(lbl) for lbl in (item.get("optionLabels") or [])]
+            num_opts = phys_cols if orient == "horizontal" else phys_rows
+            if len(raw_labels) < num_opts:
+                if orient == "horizontal":
+                    raw_labels = list("ABCDE"[:num_opts] if num_opts <= 5 else DIGITS[:num_opts])
+                else:
+                    raw_labels = list(DIGITS[:num_opts])
+            choices_str = "".join(lbl[:1] for lbl in raw_labels)
+            start_q = int(item.get("startNumber", auto_q_cursor) or auto_q_cursor)
+            if orient == "horizontal" and ftype_raw == "MCQ":
+                auto_q_cursor = start_q + phys_rows
+
+            raw_thresh = item.get("fillThreshold")
+            fill_thr = None
+            if raw_thresh is not None:
+                val = float(raw_thresh)
+                fill_thr = val / 100.0 if val > 1.0 else val
+
+            multi = item.get("allowMultiple", item.get("multiple_bubbles_allowed"))
+            fields.append(FieldSpec(
+                key=key,
+                name=name,
+                roi=roi,
+                cols=phys_cols,
+                hw_roi=None,
+                rows=phys_rows,
+                valid_digits=None,
+                multi_bubble_allowed=parse_field_multi_setting(multi),
+                orientation=orient,
+                choices=choices_str,
+                option_labels=tuple(raw_labels),
+                start_question=start_q,
+                item_prefix=str(item.get("itemPrefix", "Q") or ""),
+                field_type="mcq" if ftype_raw == "MCQ" else "grid",
+                fill_threshold=fill_thr,
+                bubble_diameter_factor=float(item.get("bubbleDiameterFactor",
+                                                      tpl.get("bubbleDiameterFactor", 0.6)) or 0.6),
+                local_alignment=bool(item.get("localAlignment",
+                                              tpl.get("localGridAlignment", True))),
+            ))
+
+    elif is_merged_schema:
+        for ocr_reg in tpl.get("ocr_regions", []) or []:
+            name = str(ocr_reg.get("name", "Serial") or "Serial")
+            key = _unique_key(name, used_keys)
+            roi = convert_xywh(float(ocr_reg.get("x", 0)), float(ocr_reg.get("y", 0)),
+                               float(ocr_reg.get("w", 0)), float(ocr_reg.get("h", 0)))
+            fields.append(FieldSpec(
+                key=key, name=name, roi=None, cols=0, hw_roi=roi,
+                is_printed=True, field_type="printed",
+            ))
+        grids = list(tpl.get("bubble_grids") or [])
+        if tpl.get("bubble_grid"):
+            grids.append(tpl["bubble_grid"])
+        for g in grids:
+            name = str(g.get("grid_name", "MCQ") or "MCQ")
+            key = _unique_key(name, used_keys)
+            rows = max(1, int(g.get("rows", 10) or 10))
+            cols = max(1, int(g.get("cols", 4) or 4))
+            gx = float(g.get("start_x", 0))
+            gy = float(g.get("start_y", 0))
+            gw = (cols - 1) * float(g.get("col_pitch", 40)) + float(g.get("bubble_w", 20))
+            gh = (rows - 1) * float(g.get("row_pitch", 40)) + float(g.get("bubble_h", 20))
+            roi = convert_xywh(gx - 10, gy - 10, gw + 20, gh + 20)
+            read_dir = str(g.get("read_direction", "")).lower()
+            orient = "vertical" if "vertical" in read_dir else "horizontal"
+            raw_labels = [str(x) for x in (g.get("option_labels") or [])]
+            num_opts = cols if orient == "horizontal" else rows
+            if len(raw_labels) < num_opts:
+                raw_labels = list(DIGITS[:num_opts] if orient == "vertical" else "ABCDE"[:num_opts])
+            is_mcq = ("mcq" in name.lower()) or str(g.get("question_prefix", "Q")).upper() == "Q"
+            fields.append(FieldSpec(
+                key=key, name=name, roi=roi, cols=cols, rows=rows,
+                orientation=orient,
+                choices="".join(l[:1] for l in raw_labels),
+                option_labels=tuple(raw_labels),
+                start_question=int(g.get("question_start", 1) or 1),
+                item_prefix=str(g.get("question_prefix", "Q") or "Q"),
+                field_type="mcq" if is_mcq else "grid",
+            ))
+        b = tpl.get("barcode")
+        if isinstance(b, dict) and b.get("w") and b.get("h"):
+            barcode_roi = convert_xywh(float(b["x"]), float(b["y"]), float(b["w"]), float(b["h"]))
+
+    else:
+        # --------------------------------------------------------------
+        # Schema C: Standard GUI / Designer JSON
+        # --------------------------------------------------------------
+        for item in tpl.get("fields", []):
+            if item.get("enabled", True) is False:
+                continue
+            name = str(item.get("name", "") or "Field")
+            key = _unique_key(name, used_keys)
+            scaled_roi = convert_corners(item.get("omr_roi"))
+            scaled_hw = convert_corners(item.get("hw_roi"))
+            raw_kind = str(item.get("kind", "") or "").strip().lower()
+            raw_cols = int(item.get("cols", 0) or 0)
+            raw_rows = int(item.get("rows", 10) or 10)
+
+            if scaled_roi is None or raw_cols == 0 or raw_kind in ("printed", "handwritten"):
+                fields.append(FieldSpec(
+                    key=key, name=name, roi=None, cols=0, hw_roi=scaled_hw,
+                    rows=raw_rows, is_printed=(raw_kind == "printed"),
+                    field_type="printed" if raw_kind == "printed" else "handwritten",
+                ))
+                continue
+
+            orientation = str(item.get("orientation", "")).strip().lower()
+            is_mcq_name = ("mcq" in name.lower() or "question" in name.lower()) and "booklet" not in name.lower()
+            raw_vd = str(item.get("valid_digits", "") or "")
+            vd_has_letters = any(ch.isalpha() for ch in raw_vd)
+            vd_is_numeric = bool(raw_vd.strip()) and not vd_has_letters and any(ch.isdigit() for ch in raw_vd)
+
+            if not orientation:
+                # 1-row horizontal strip drawn as cols=1, rows=N (e.g. paper_code)
+                if raw_cols == 1 and raw_rows > 1 and scaled_roi[2] > scaled_roi[3] * 1.8:
+                    orientation = "horizontal"
+                elif vd_is_numeric and not is_mcq_name:
+                    orientation = "vertical"
+                elif scaled_roi[3] > scaled_roi[2] and raw_cols > raw_rows and raw_rows <= 6:
+                    orientation = "horizontal"
+                elif is_mcq_name and raw_cols > raw_rows:
+                    orientation = "horizontal"
+                elif raw_cols > raw_rows and raw_rows == 1:
+                    orientation = "horizontal"
+                else:
+                    orientation = "vertical"
+
+            # Normalize physical X-columns vs physical Y-rows for horizontal blocks
+            if orientation == "horizontal" and raw_cols == 1 and raw_rows > 1 and scaled_roi[2] > scaled_roi[3] * 1.8:
+                phys_cols, phys_rows = raw_rows, 1
+            elif orientation == "horizontal" and raw_cols > raw_rows and scaled_roi[3] > scaled_roi[2]:
+                phys_cols, phys_rows = raw_rows, raw_cols
             else:
-                orientation = "vertical"
+                phys_cols, phys_rows = raw_cols, raw_rows
 
-        # Normalize physical X-columns vs physical Y-rows for horizontal MCQ blocks
-        if orientation == "horizontal" and raw_cols > raw_rows and scaled_roi and scaled_roi[3] > scaled_roi[2]:
-            phys_cols, phys_rows = raw_rows, raw_cols
-        else:
-            phys_cols, phys_rows = raw_cols, raw_rows
+            num_opts = phys_cols if orientation == "horizontal" else phys_rows
+            num_items = phys_rows if orientation == "horizontal" else phys_cols
 
-        choices = str(item.get("choices", "")).strip()
-        if not choices:
-            if orientation == "horizontal":
-                choices = "ABCD"[:phys_cols] if phys_cols <= 4 else "ABCDE"[:phys_cols]
+            opt_labels_raw = item.get("option_labels") or item.get("optionLabels")
+            choices = str(item.get("choices", "") or "").strip()
+            option_labels: Optional[Tuple[str, ...]] = None
+
+            if isinstance(opt_labels_raw, (list, tuple)) and len(opt_labels_raw) >= num_opts:
+                option_labels = tuple(str(x) for x in opt_labels_raw[:num_opts])
+                choices = "".join(lbl[:1] for lbl in option_labels)
+            elif choices:
+                if "," in choices:
+                    toks = [t.strip() for t in choices.split(",") if t.strip()]
+                    option_labels = tuple(toks[:num_opts])
+                    choices = "".join(lbl[:1] for lbl in option_labels)
+                else:
+                    option_labels = tuple(choices[:num_opts])
             else:
-                if vd_is_numeric:
-                    # Use numeric labels from valid_digits (e.g. "1,2,3,4,5").
-                    vd_tokens = [t.strip() for t in re.split(r'[,\s;]+', raw_vd)
-                                 if t.strip().isdigit()]
-                    if len(vd_tokens) >= phys_rows:
-                        choices = "".join(vd_tokens[:phys_rows])
-                    elif vd_tokens:
-                        # Pad to phys_rows with sequential digits after last token.
-                        choices = "".join(vd_tokens)
-                        nxt = int(vd_tokens[-1]) + 1
-                        while len(choices) < phys_rows and nxt <= 9:
-                            choices += str(nxt)
-                            nxt += 1
-                        choices = (choices + DIGITS)[:phys_rows]
+                if orientation == "horizontal":
+                    if vd_is_numeric:
+                        vd_tokens = [t.strip() for t in re.split(r'[,\s;]+', raw_vd) if t.strip().isdigit()]
+                        if len(vd_tokens) >= num_opts:
+                            option_labels = tuple(vd_tokens[:num_opts])
+                            choices = "".join(option_labels)
+                    if not choices:
+                        choices = "ABCD"[:num_opts] if num_opts <= 4 else "ABCDE"[:num_opts]
+                        option_labels = tuple(choices)
+                else:
+                    if vd_is_numeric:
+                        vd_tokens = [t.strip() for t in re.split(r'[,\s;]+', raw_vd) if t.strip().isdigit()]
+                        if len(vd_tokens) >= phys_rows:
+                            choices = "".join(vd_tokens[:phys_rows])
+                        elif vd_tokens:
+                            choices = "".join(vd_tokens)
+                            nxt = int(vd_tokens[-1]) + 1
+                            while len(choices) < phys_rows and nxt <= 9:
+                                choices += str(nxt)
+                                nxt += 1
+                            choices = (choices + DIGITS)[:phys_rows]
+                        else:
+                            choices = DIGITS[:phys_rows]
                     else:
                         choices = DIGITS[:phys_rows]
-                else:
-                    choices = DIGITS[:phys_rows]
+                    option_labels = tuple(choices)
 
-        # Extract starting question number from field name (e.g., "MCQ Answers 31-60" -> 31)
-        if "start_question" in item:
-            start_q = int(item["start_question"])
-        else:
-            m = re.search(r"(\d+)\s*[-–to]+\s*(\d+)", name)
-            if m and orientation == "horizontal":
-                start_q = int(m.group(1))
+            if "start_question" in item:
+                start_q = int(item["start_question"])
             else:
-                start_q = auto_q_cursor
-        if orientation == "horizontal":
-            auto_q_cursor = start_q + phys_rows
-
-        digits = item.get("valid_digits")
-        parsed: Optional[List[Set[int]]] = None
-        if digits:
-            entries = [digits] if isinstance(digits, str) else digits
-            parsed = []
-            num_opts = phys_cols if orientation == "horizontal" else phys_rows
-            all_opts = set(range(num_opts))
-            for entry in entries:
-                token = entry if isinstance(entry, str) else "".join(map(str, entry))
-                token = token.strip().lower()
-                if token in ("all", "*", "", "abcd", "abcde"):
-                    parsed.append(all_opts)
+                m = re.search(r"(\d+)\s*[-–to]+\s*(\d+)", name)
+                if m and orientation == "horizontal":
+                    start_q = int(m.group(1))
                 else:
-                    idx_set = set()
-                    for ch in token.upper():
-                        if ch in choices:
-                            idx_set.add(choices.index(ch))
-                        elif ch.isdigit():
-                            idx_set.add(int(ch))
-                    parsed.append(idx_set if idx_set else all_opts)
+                    start_q = auto_q_cursor
+            is_mcq_field = (raw_kind == "mcq") or (orientation == "horizontal" and (is_mcq_name or phys_rows > 1))
+            if orientation == "horizontal" and is_mcq_field:
+                auto_q_cursor = start_q + phys_rows
 
-        multi = item.get("multiple_bubbles_allowed")
-        if multi is None:
-            multi = item.get("allow_multiple_bubbles")
-        fields.append(FieldSpec(
-            key=key, name=item["name"], roi=scaled_roi,
-            cols=phys_cols, hw_roi=convert(item.get("hw_roi")),
-            rows=phys_rows, valid_digits=parsed,
-            multi_bubble_allowed=parse_field_multi_setting(multi),
-            orientation=orientation,
-            choices=choices,
-            start_question=start_q,
-        ))
+            parsed = _parse_valid_digits(item.get("valid_digits"), num_opts, choices, num_items)
+            multi = item.get("multiple_bubbles_allowed")
+            if multi is None:
+                multi = item.get("allow_multiple_bubbles")
 
-    barcode_roi = convert(tpl.get("barcode_roi")) or DEFAULT_BARCODE_ROI
-    mode = "darkest" if template_allows_multiple(tpl) else "unique"
+            raw_thresh = item.get("fill_threshold")
+            fill_thr = None
+            if raw_thresh is not None:
+                val = float(raw_thresh)
+                fill_thr = val / 100.0 if val > 1.0 else val
+
+            fields.append(FieldSpec(
+                key=key,
+                name=name,
+                roi=scaled_roi,
+                cols=phys_cols,
+                hw_roi=scaled_hw,
+                rows=phys_rows,
+                valid_digits=parsed,
+                multi_bubble_allowed=parse_field_multi_setting(multi),
+                orientation=orientation,
+                choices=choices,
+                option_labels=option_labels,
+                start_question=start_q,
+                item_prefix=str(item.get("item_prefix", "Q") or "Q"),
+                field_type="mcq" if is_mcq_field else "grid",
+                fill_threshold=fill_thr,
+                bubble_diameter_factor=float(item.get("bubble_diameter_factor",
+                                                      tpl.get("bubbleDiameterFactor", 0.6)) or 0.6),
+                local_alignment=bool(item.get("local_alignment",
+                                              tpl.get("localGridAlignment", True))),
+            ))
+
+        # Strictly honor template's barcode_roi: null/absent means NO barcode on this sheet!
+        barcode_roi = convert_corners(tpl.get("barcode_roi"))
+
+    # Alignment config (scale anchors to target canvas)
+    alignment_cfg = None
+    raw_align = tpl.get("alignment") or tpl.get("fiducials")
+    if isinstance(raw_align, dict) and raw_align.get("anchors"):
+        scaled_anchors = []
+        for a in raw_align["anchors"]:
+            scaled_anchors.append({
+                "x": float(a["x"]) * sx,
+                "y": float(a["y"]) * sy,
+                "expectedWidth": float(a.get("expectedWidth", 0.0) or 0.0) * sx,
+                "expectedHeight": float(a.get("expectedHeight", 0.0) or 0.0) * sy,
+                "solidity": float(a.get("solidity", 0.0) or 0.0),
+            })
+        alignment_cfg = {
+            "mode": raw_align.get("mode", "ANCHORS"),
+            "anchors": scaled_anchors,
+            "search_radius": float(raw_align.get("searchRadius",
+                                                 raw_align.get("search_radius", 48.0)) or 48.0) * max(sx, sy),
+        }
 
     # Warn when any physical grid column is too narrow to reliably detect bubbles
-    min_col_px = 12.0
+    min_col_px = 10.0
     for f in fields:
         if f.roi and f.cols > 0:
-            x, y, w, h = f.roi
-            col_w = w / f.cols
+            _fx, _fy, fw, _fh = f.roi
+            col_w = fw / float(f.cols)
             if col_w < min_col_px:
                 warnings.warn(
                     "Template field '%s': column width %.1fpx is too narrow "
@@ -1457,7 +2380,147 @@ def load_template(path: str, target_size: Tuple[int, int]
                     % (f.name, col_w, f.cols),
                     stacklevel=2)
 
-    return fields, barcode_roi, mode
+    answer_key = tpl.get("answerKey") or tpl.get("answer_key") or None
+    if isinstance(answer_key, dict) and not answer_key:
+        answer_key = None
+    answer_keys = tpl.get("answerKeys") or tpl.get("answer_keys") or None
+    if isinstance(answer_keys, dict) and not answer_keys:
+        answer_keys = None
+
+    return TemplateConfig(
+        fields=fields,
+        barcode_roi=barcode_roi,
+        multi_bubble_mode="darkest" if template_allows_multiple(tpl) else "unique",
+        canvas_size=(tw, th),
+        alignment=alignment_cfg,
+        color_dropout=str(tpl.get("colorDropout", tpl.get("color_dropout", "AUTO")) or "AUTO").upper(),
+        local_grid_alignment=bool(tpl.get("localGridAlignment", True)),
+        bubble_diameter_factor=float(tpl.get("bubbleDiameterFactor", 0.6) or 0.6),
+        grading=tpl.get("grading"),
+        answer_key=answer_key,
+        answer_keys=answer_keys,
+        paper_code_key=tpl.get("paperCodeKey") or tpl.get("paper_code_key"),
+        export_column_order=list(tpl.get("exportColumnOrder") or tpl.get("export_column_order") or []),
+        validation_rules=list(tpl.get("validation_rules") or []),
+        fiducial_margin_mode=tpl.get("fiducial_margin_mode"),
+    )
+
+
+def load_template(path: str, target_size: Optional[Tuple[int, int]] = None
+                  ) -> Tuple[List[FieldSpec], Optional[Tuple[int, int, int, int]], str]:
+    """Load template JSON (backward-compatible wrapper around load_template_config)."""
+    cfg = load_template_config(path, target_size=target_size)
+    return cfg.fields, cfg.barcode_roi, cfg.multi_bubble_mode
+
+
+def get_template_column_schema(template_path: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Derive dynamic table/export/validation columns solely from the given template
+    (or DEFAULT_FIELDS when no template is supplied).
+    """
+    if template_path and os.path.exists(template_path):
+        cfg = load_template_config(template_path, target_size=None)
+        specs = cfg.fields
+        has_barcode = cfg.barcode_roi is not None
+        has_grading = bool(
+            (cfg.grading and cfg.grading.get("enabled"))
+            or cfg.answer_key
+            or cfg.answer_keys
+        )
+        export_order = cfg.export_column_order
+        mode = cfg.multi_bubble_mode
+        canvas_size = cfg.canvas_size
+    else:
+        specs = DEFAULT_FIELDS
+        has_barcode = True
+        has_grading = False
+        export_order = []
+        mode = MULTI_BUBBLE_MODE
+        canvas_size = TARGET_SIZE
+
+    field_keys: List[str] = []
+    field_labels: Dict[str, str] = {}
+    grid_keys: List[str] = []
+    ocr_keys: List[str] = []
+    question_keys: List[str] = []
+    has_mcq = False
+
+    for s in specs:
+        field_keys.append(s.key)
+        field_labels[s.key] = s.name
+        if s.roi and s.cols > 0:
+            grid_keys.append(s.key)
+        if s.hw_roi:
+            ocr_keys.append(s.key)
+        if s.orientation == "horizontal" and s.field_type == "mcq":
+            has_mcq = True
+            for i in range(s.rows):
+                q_key = f"{s.item_prefix}{s.start_question + i}"
+                question_keys.append(q_key)
+                field_labels[q_key] = q_key
+
+    if has_barcode:
+        field_labels["barcode"] = "Barcode"
+    if has_mcq:
+        field_labels["answers"] = "Answers"
+    if has_grading:
+        for gk, gl in (("score", "Score"), ("correct", "Correct"),
+                       ("wrong", "Wrong"), ("blank", "Blank"),
+                       ("percentage", "Score %")):
+            field_labels[gk] = gl
+    field_labels["confidence"] = "Confidence"
+    field_labels["file"] = "File"
+    field_labels["status"] = "Status"
+    field_labels["flags"] = "Flags"
+
+    available: List[str] = list(field_keys)
+    if has_barcode:
+        available.append("barcode")
+    if has_mcq:
+        available.append("answers")
+    if has_grading:
+        available.extend(["score", "correct", "wrong", "blank", "percentage"])
+    available.extend(["confidence", "file", "status", "flags"])
+    for qk in question_keys:
+        if qk not in available:
+            available.append(qk)
+
+    if export_order:
+        default_cols = [c for c in export_order if c in available]
+        for tail in ("file", "status", "flags"):
+            if tail not in default_cols:
+                default_cols.append(tail)
+    else:
+        default_cols = list(field_keys)
+        if has_barcode:
+            default_cols.append("barcode")
+        if has_mcq:
+            default_cols.append("answers")
+        if has_grading:
+            default_cols.append("score")
+        default_cols.extend(["file", "status", "flags"])
+
+    rule_fields = list(field_keys)
+    if has_barcode:
+        rule_fields.append("barcode")
+    if has_grading:
+        rule_fields.append("score")
+
+    return {
+        "field_keys": field_keys,
+        "field_labels": field_labels,
+        "grid_keys": grid_keys,
+        "ocr_keys": ocr_keys,
+        "question_keys": question_keys,
+        "has_barcode": has_barcode,
+        "has_mcq": has_mcq,
+        "has_grading": has_grading,
+        "available_columns": available,
+        "default_columns": default_cols,
+        "rule_fields": rule_fields,
+        "multi_bubble_mode": mode,
+        "canvas_size": canvas_size,
+    }
 
 
 # ===========================================================================
@@ -1473,24 +2536,125 @@ def collect_images(target: str) -> List[str]:
     return [target]
 
 
+def _evaluate_grading(
+    result: Dict[str, Any],
+    template_config: Optional[TemplateConfig],
+) -> Optional[Dict[str, Any]]:
+    """Grade MCQ answers against template answerKey / answerKeys when available."""
+    if template_config is None:
+        return None
+    grading_cfg = template_config.grading or {}
+    answer_key = template_config.answer_key
+    answer_keys = template_config.answer_keys
+    if not answer_key and not answer_keys:
+        return None
+    if grading_cfg and grading_cfg.get("enabled") is False and not (answer_key or answer_keys):
+        return None
+
+    # Resolve set-specific answer key via paper_code_key if present
+    active_key: Optional[Dict[str, str]] = answer_key
+    if answer_keys and template_config.paper_code_key:
+        code_val = ""
+        for f in result.get("fields", []):
+            if f.get("key") == template_config.paper_code_key:
+                code_val = str(f.get("omr_value", "") or "").strip()
+                break
+        if code_val and code_val in answer_keys:
+            active_key = answer_keys[code_val]
+    if not active_key:
+        return None
+
+    mcq_answers = result.get("mcq_answers") or {}
+    if not mcq_answers:
+        return None
+
+    marks_correct = float(grading_cfg.get("marksPerCorrect", grading_cfg.get("marks_per_correct", 1.0)) or 1.0)
+    neg_enabled = bool(grading_cfg.get("negativeMarking", grading_cfg.get("negative_marking", False)))
+    neg_marks = float(grading_cfg.get("negativeMarksPerWrong", grading_cfg.get("negative_marks_per_wrong", 0.25)) or 0.25)
+
+    correct = wrong = blank = multiple = 0
+    details: Dict[str, Dict[str, Any]] = {}
+    for raw_q, expected in active_key.items():
+        q_num = str(raw_q).lstrip("Qq")
+        actual = mcq_answers.get(q_num)
+        if actual is None:
+            actual = mcq_answers.get(str(raw_q))
+        exp = str(expected or "").strip().upper()
+        act = str(actual or "").strip().upper()
+        if not act or act in ("#", "?"):
+            blank += 1
+            st = "BLANK"
+        elif act == exp:
+            correct += 1
+            st = "CORRECT"
+        else:
+            wrong += 1
+            st = "WRONG"
+        details[str(raw_q)] = {"expected": exp, "actual": act or None, "status": st}
+
+    total_q = len(active_key)
+    score = correct * marks_correct - (wrong * neg_marks if neg_enabled else 0.0)
+    max_score = total_q * marks_correct
+    pct = round((score / max_score) * 100.0, 2) if max_score > 0 else 0.0
+    return {
+        "total_questions": total_q,
+        "correct": correct,
+        "wrong": wrong,
+        "blank": blank,
+        "multiple": multiple,
+        "score": round(score, 2),
+        "max_score": round(max_score, 2),
+        "percentage": pct,
+        "details": details,
+    }
+
+
+def _apply_builtin_template_rules(
+    result: Dict[str, Any],
+    template_config: Optional[TemplateConfig],
+) -> None:
+    """Apply validation_rules embedded in a template (e.g., marks_match)."""
+    if not template_config or not template_config.validation_rules:
+        return
+    field_vals = {f["key"]: str(f.get("omr_value", "") or "") for f in result.get("fields", [])}
+    flags: List[str] = result.setdefault("validation_flags", [])
+    for rule in template_config.validation_rules:
+        if rule.get("rule") == "marks_match":
+            f_names = rule.get("fields") or []
+            keys = [_key_from_name(fn) or fn for fn in f_names]
+            vals = [field_vals.get(k, "") for k in keys if k in field_vals]
+            if len(vals) >= 2 and len(set(vals)) > 1:
+                flags.append(f"marks_match mismatch: {' vs '.join(f'{k}={field_vals[k]}' for k in keys if k in field_vals)}")
+                result["status"] = "REVIEW_NEEDED"
+
+
 def process_image(image_path: str, specs: List[FieldSpec],
-                  barcode_roi: Tuple[int, int, int, int], args: argparse.Namespace,
-                  ocr: DigitOCR) -> Dict[str, Any]:
+                  barcode_roi: Optional[Tuple[int, int, int, int]],
+                  args: argparse.Namespace,
+                  ocr: DigitOCR,
+                  template_config: Optional[TemplateConfig] = None) -> Dict[str, Any]:
     image = cv2.imread(image_path)
     if image is None:
         raise ValueError(f"Unable to decode image: {image_path}")
 
     raw_debug = image.copy() if args.debug_dir else None
-    warped, alignment = align_sheet(image, args.target_size, debug=raw_debug)
+    warped, alignment = align_sheet(image, args.target_size, debug=raw_debug,
+                                    template_config=template_config)
 
-    binary = isolate_black_ink(warped)
+    color_dropout = template_config.color_dropout if template_config else "AUTO"
+    binary = isolate_black_ink(warped, color_dropout=color_dropout)
     debug = warped.copy()
     flags: List[str] = []
 
-    barcode = decode_barcode(warped, barcode_roi, debug)
+    has_barcode = barcode_roi is not None
+    if barcode_roi is not None:
+        barcode = decode_barcode(warped, barcode_roi, debug)
+    else:
+        barcode = {"value": None, "status": "DISABLED", "reason": "No barcode region in template"}
 
     fields: List[Dict[str, Any]] = []
     all_mcq_answers: Dict[str, Optional[str]] = {}
+    all_prefixed_answers: Dict[str, Optional[str]] = {}
     for spec in specs:
         if not spec.roi or spec.cols == 0:
             continue
@@ -1502,15 +2666,18 @@ def process_image(image_path: str, specs: List[FieldSpec],
                                                           PARTIAL_INK_MIN),
                                   multi_bubble_mode=getattr(
                                       args, "multi_bubble_mode",
-                                      MULTI_BUBBLE_MODE))
+                                      MULTI_BUBBLE_MODE),
+                                  color_dropout=color_dropout)
         if record["status"] != "OK":
             flags.append(f"{spec.key}: OMR grid requires review")
         if "answers" in record:
             all_mcq_answers.update(record["answers"])
+        if "prefixed_answers" in record:
+            all_prefixed_answers.update(record["prefixed_answers"])
         fields.append(record)
 
-    red_for_ocr = cv2.split(warped)[2]
-    ocr_results = run_ocr(red_for_ocr, specs, ocr, debug)
+    ocr_channel = warped[:, :, 2] if (color_dropout == "RED" or _has_colored_grid(warped)) else cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
+    ocr_results = run_ocr(ocr_channel, specs, ocr, debug)
 
     ocr_by_key: Dict[str, Dict[str, Any]] = {}
     for spec in specs:
@@ -1520,6 +2687,7 @@ def process_image(image_path: str, specs: List[FieldSpec],
     stem_digits = "".join(ch for ch in
                           os.path.splitext(os.path.basename(image_path))[0]
                           if ch in DIGITS)
+    serial_entry: Optional[Dict[str, Any]] = None
     for spec in specs:
         if spec.hw_roi and ("serial" in spec.key.lower() or "serial" in spec.name.lower()):
             entry = ocr_by_key.get(spec.key, {"value": "", "status": "NO_OCR"})
@@ -1531,20 +2699,42 @@ def process_image(image_path: str, specs: List[FieldSpec],
                 entry["note"] = (f"OCR read '{entry['ocr_value']}' "
                                  f"(conf={entry['ocr_confidence']}); "
                                  "used 6-digit image filename")
+            if serial_entry is None:
+                serial_entry = entry
+
+    if serial_entry is None:
+        serial_entry = ocr_by_key.get("printed_serial", {"value": "", "status": "NO_OCR"})
+
+    template_columns = [spec.key for spec in specs]
+    field_labels = {spec.key: spec.name for spec in specs}
+    confs = [float(f.get("confidence", 1.0)) for f in fields]
+    overall_conf = round(float(np.mean(confs)), 3) if confs else 1.0
 
     result: Dict[str, Any] = {
         "image": os.path.abspath(image_path),
         "status": "REVIEW_NEEDED" if flags else "OK",
+        "confidence": overall_conf,
         "alignment": alignment,
         "barcode": barcode,
-        "printed_serial": ocr_by_key.get("printed_serial",
-                                         {"value": "", "status": "NO_OCR"}),
+        "has_barcode": has_barcode,
+        "has_mcq": bool(all_mcq_answers),
+        "template_columns": template_columns,
+        "field_labels": field_labels,
+        "printed_serial": serial_entry,
         "ocr_by_key": ocr_by_key,
         "fields": fields,
         "validation_flags": flags,
     }
     if all_mcq_answers:
         result["mcq_answers"] = all_mcq_answers
+        result["prefixed_mcq_answers"] = all_prefixed_answers
+
+    grading = _evaluate_grading(result, template_config)
+    result["has_grading"] = grading is not None
+    if grading is not None:
+        result["grading"] = grading
+
+    _apply_builtin_template_rules(result, template_config)
 
     if args.debug_dir or args.calibration:
         os.makedirs(args.debug_dir, exist_ok=True)
@@ -1557,29 +2747,85 @@ def process_image(image_path: str, specs: List[FieldSpec],
     return result
 
 
+def _question_order(question: Any) -> Tuple[int, str]:
+    s = str(question).lstrip("Qq")
+    try:
+        return (0, f"{int(s):06d}")
+    except (TypeError, ValueError):
+        return (1, str(question))
+
+
+def extract_result_columns(result: Dict[str, Any]) -> Dict[str, str]:
+    """
+    Build a flat column_key -> string mapping from a scan result, driven
+    entirely by the template fields present in the result.
+    """
+    values: Dict[str, str] = {}
+    for f in result.get("fields", []):
+        values[f["key"]] = str(f.get("omr_value", "") or "")
+
+    for k, entry in result.get("ocr_by_key", {}).items():
+        val = str(entry.get("value", "") or "")
+        values[k] = val
+        if "serial" in k.lower() and "serial" not in values:
+            values["serial"] = val
+
+    if "serial" not in values:
+        ps = result.get("printed_serial", {}) or {}
+        if ps.get("value"):
+            values["serial"] = str(ps.get("value", "") or "")
+
+    if result.get("has_barcode", True):
+        bc = result.get("barcode") or {}
+        if bc.get("status") != "DISABLED":
+            values["barcode"] = str(bc.get("value") or "UNREADABLE_BARCODE")
+
+    answers = result.get("mcq_answers") or {}
+    if answers:
+        values["answers"] = " ".join(
+            f"{q}:{answers[q]}"
+            for q in sorted(answers, key=_question_order)
+            if answers.get(q) not in (None, "")
+        )
+        for q, ans in answers.items():
+            values[str(q)] = "" if ans is None else str(ans)
+            values[f"Q{q}"] = "" if ans is None else str(ans)
+    for pq, ans in (result.get("prefixed_mcq_answers") or {}).items():
+        values[str(pq)] = "" if ans is None else str(ans)
+
+    grading = result.get("grading")
+    if isinstance(grading, dict):
+        values["score"] = f"{grading.get('score', 0)}/{grading.get('max_score', 0)}"
+        values["correct"] = str(grading.get("correct", 0))
+        values["wrong"] = str(grading.get("wrong", 0))
+        values["blank"] = str(grading.get("blank", 0))
+        values["percentage"] = f"{grading.get('percentage', 0)}%"
+
+    values["confidence"] = f"{float(result.get('confidence', 1.0)) * 100:.0f}%"
+    values["file"] = os.path.basename(result.get("image", "") or "")
+    values["status"] = str(result.get("status", "") or "")
+    values["flags"] = "; ".join(result.get("validation_flags", []) or [])
+    return values
+
+
 def summary_line(result: Dict[str, Any], include_flags: bool = True) -> str:
-    """Compact row built dynamically from the template's field order."""
-    fields = result.get("fields", [])
-    values = {f["key"]: f["omr_value"] for f in fields}
+    """Compact pipe-delimited row built dynamically from the template's fields."""
+    col_map = extract_result_columns(result)
+    tpl_cols = result.get("template_columns")
+    if tpl_cols is None:
+        tpl_cols = [f["key"] for f in result.get("fields", [])]
 
-    serial = result.get("printed_serial", {}).get("value") or ""
-    if not serial:
-        for key, entry in result.get("ocr_by_key", {}).items():
-            if "serial" in key.lower():
-                serial = entry.get("value") or ""
-                break
-
-    cells = [serial]
-    grid_keys = [f["key"] for f in fields]
-    cells.extend(values.get(key, "") for key in grid_keys)
-    cells.append(result["barcode"].get("value") or "UNREADABLE_BARCODE")
-
-    emitted = set(grid_keys) | {"printed_serial", "barcode"}
-    extra = [str(values[k]) for k in grid_keys if k not in emitted and values.get(k) not in (None, "")]
-    cells.append(" ".join(extra))
+    ordered_keys: List[str] = list(tpl_cols)
+    if result.get("has_barcode") and "barcode" not in ordered_keys:
+        ordered_keys.append("barcode")
+    if result.get("has_mcq") and "answers" not in ordered_keys:
+        ordered_keys.append("answers")
+    if result.get("has_grading") and "score" not in ordered_keys:
+        ordered_keys.append("score")
     if include_flags:
-        cells.append(";".join(result.get("validation_flags", [])))
-    return "|".join(cells)
+        ordered_keys.append("flags")
+
+    return "|".join(col_map.get(k, "") for k in ordered_keys)
 
 
 # ===========================================================================
@@ -1776,7 +3022,7 @@ def apply_cross_result_rules(results: List[Dict[str, Any]],
 
 def scan_folder(target: str, *, template: Optional[str] = None,
                 rules: Optional[str] = None,
-                target_size: Tuple[int, int] = TARGET_SIZE,
+                target_size: Optional[Tuple[int, int]] = None,
                 fill_threshold: float = FILL_THRESHOLD,
                 partial_threshold: float = PARTIAL_THRESHOLD,
                 partial_dominance: float = PARTIAL_DOMINANCE,
@@ -1787,22 +3033,29 @@ def scan_folder(target: str, *, template: Optional[str] = None,
                 on_result: Optional[Any] = None
                 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Programmatic entry point used by the GUI (and the CLI)."""
-    args = argparse.Namespace(
-        target_size=tuple(target_size), fill_threshold=fill_threshold,
-        partial_threshold=partial_threshold, partial_dominance=partial_dominance,
-        partial_ink_min=partial_ink_min,
-        multi_bubble_mode=MULTI_BUBBLE_MODE,
-        debug_dir=debug_dir, calibration=calibration, no_debug=not debug_dir)
-
     images = collect_images(target)
     if not images:
         return [], [f"No images found at: {target}"]
 
-    specs = DEFAULT_FIELDS
-    barcode_roi = DEFAULT_BARCODE_ROI
+    template_config: Optional[TemplateConfig] = None
     if template:
-        specs, barcode_roi, args.multi_bubble_mode = load_template(
-            template, tuple(target_size))
+        template_config = load_template_config(template, target_size=target_size)
+        specs = template_config.fields
+        barcode_roi = template_config.barcode_roi
+        eff_target_size = template_config.canvas_size
+        multi_mode = template_config.multi_bubble_mode
+    else:
+        specs = DEFAULT_FIELDS
+        barcode_roi = DEFAULT_BARCODE_ROI
+        eff_target_size = tuple(target_size) if target_size else TARGET_SIZE
+        multi_mode = MULTI_BUBBLE_MODE
+
+    args = argparse.Namespace(
+        target_size=eff_target_size, fill_threshold=fill_threshold,
+        partial_threshold=partial_threshold, partial_dominance=partial_dominance,
+        partial_ink_min=partial_ink_min,
+        multi_bubble_mode=multi_mode,
+        debug_dir=debug_dir, calibration=calibration, no_debug=not debug_dir)
 
     rule_set: Optional[Dict[str, Any]] = None
     if rules:
@@ -1815,7 +3068,8 @@ def scan_folder(target: str, *, template: Optional[str] = None,
         if progress:
             progress(index, len(images), os.path.basename(path))
         try:
-            result = process_image(path, specs, barcode_roi, args, ocr)
+            result = process_image(path, specs, barcode_roi, args, ocr,
+                                   template_config=template_config)
             if rule_set:
                 apply_rules(result, rule_set)
             results.append(result)
@@ -1836,11 +3090,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Optional JSON result path (JSON is not written by default)")
     p.add_argument("--txt-output", default="omr_results.txt", help="TXT summary path")
     p.add_argument("--template", default=None,
-                   help="Optional ROI template JSON (auto-scaled to target size)")
+                   help="Optional ROI template JSON (uses template canvas size unless --target-size is given)")
     p.add_argument("--rules", default=None,
                    help="Optional validation rules JSON created by the GUI")
-    p.add_argument("--target-size", nargs=2, type=int, default=list(TARGET_SIZE),
-                   metavar=("W", "H"), help="Normalized canvas size (default: 1000 2400)")
+    p.add_argument("--target-size", nargs=2, type=int, default=None,
+                   metavar=("W", "H"), help="Normalized canvas size (default: template canvas or 1000 2400)")
     p.add_argument("--fill-threshold", type=float, default=FILL_THRESHOLD,
                    help=f"Main fill-ratio threshold (default: {FILL_THRESHOLD})")
     p.add_argument("--partial-threshold", type=float, default=PARTIAL_THRESHOLD,
@@ -1881,7 +3135,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     results, errors = scan_folder(
         args.target, template=args.template, rules=args.rules,
-        target_size=tuple(args.target_size), fill_threshold=args.fill_threshold,
+        target_size=tuple(args.target_size) if args.target_size else None,
+        fill_threshold=args.fill_threshold,
         partial_threshold=args.partial_threshold,
         partial_dominance=args.partial_dominance,
         partial_ink_min=args.partial_ink_min,

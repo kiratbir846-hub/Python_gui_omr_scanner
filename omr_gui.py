@@ -421,12 +421,15 @@ class OMRGui(ctk.CTk):
             self._init_default_columns()
         else:
             try:
-                specs, barcode_roi, tpl_name = backend.load_template(
+                specs, barcode_roi, mode = backend.load_template(
                     template_path, target_size=backend.TARGET_SIZE)
                 self._build_columns_from_template(specs)
                 # Show the template name in the scan tab for feedback
                 if hasattr(self, 'tpl_info_var'):
-                    self.tpl_info_var.set(f"Loaded: {tpl_name}  |  {len(specs)} field(s)")
+                    name = os.path.basename(template_path)
+                    self.tpl_info_var.set(
+                        f"Loaded: {name}  |  {len(specs)} field(s)  |  "
+                        f"multiple bubbles: {mode}")
             except Exception as exc:
                 self._init_default_columns()
                 messagebox.showerror(
@@ -546,10 +549,6 @@ class OMRGui(ctk.CTk):
         self.tree_frame = ctk.CTkFrame(parent)
         self.tree_frame.pack(fill="both", expand=True, padx=12, pady=(4, 6))
         self._rebuild_result_tree()
-        self.result_tree.bind("<Double-1>", lambda _e: self._show_selected_detail())
-        self.result_tree.bind("<MouseWheel>", self._on_tree_mousewheel)
-        self.result_tree.bind("<Button-4>", self._on_tree_mousewheel)
-        self.result_tree.bind("<Button-5>", self._on_tree_mousewheel)
 
     def _rebuild_result_tree(self) -> None:
         """Rebuild the results tree columns from self.output_columns."""
@@ -583,6 +582,11 @@ class OMRGui(ctk.CTk):
         hsb.grid(row=1, column=0, sticky="ew", padx=(6, 0), pady=(0, 6))
         self.tree_frame.grid_rowconfigure(0, weight=1)
         self.tree_frame.grid_columnconfigure(0, weight=1)
+        # Re-bind here because a template change rebuilds the Treeview widget.
+        self.result_tree.bind("<Double-1>", lambda _e: self._show_selected_detail())
+        self.result_tree.bind("<MouseWheel>", self._on_tree_mousewheel)
+        self.result_tree.bind("<Button-4>", self._on_tree_mousewheel)
+        self.result_tree.bind("<Button-5>", self._on_tree_mousewheel)
 
     def _set_tree_headings(self) -> None:
         """Apply template-specific heading labels to result tree columns."""
@@ -650,23 +654,19 @@ class OMRGui(ctk.CTk):
                 seen.append(name)
         return seen or (self.output_columns[:7] if self.output_columns else list(OUTPUT_COLUMNS[:7]))
 
-    def _record_value(self, result: Dict[str, Any], column: str) -> str:
+    def _result_cells(self, result: Dict[str, Any]) -> Dict[str, str]:
+        """Map every export column name to its display/export value."""
         cells = backend.summary_line(result, include_flags=False).split("|")
-        # Build dynamic mapping: first cell is serial, then grid fields in
-        # template order, then barcode, then answers.
-        fields = result.get("fields", [])
-        grid_keys = [f["key"] for f in fields]
+        grid_keys = [f["key"] for f in result.get("fields", [])]
         names = ["serial"] + grid_keys + ["barcode", "answers"]
-        values = dict(zip(names, cells))
-        if column in values:
-            return values[column]
-        if column == "file":
-            return os.path.basename(result.get("image", ""))
-        if column == "status":
-            return str(result.get("status", ""))
-        if column == "flags":
-            return "; ".join(result.get("validation_flags", []))
-        return ""
+        values = {name: value for name, value in zip(names, cells)}
+        values["file"] = os.path.basename(result.get("image", "") or "")
+        values["status"] = str(result.get("status", "") or "")
+        values["flags"] = "; ".join(result.get("validation_flags", []) or [])
+        return values
+
+    def _record_value(self, result: Dict[str, Any], column: str) -> str:
+        return self._result_cells(result).get(column, "")
 
     def _export_records(self, records: Optional[List[Dict[str, Any]]] = None,
                         path: Optional[str] = None,
@@ -867,19 +867,9 @@ class OMRGui(ctk.CTk):
         self.after(120, self._drain_queue)
 
     def _insert_result_row(self, result: Dict[str, Any]) -> None:
-        cells = backend.summary_line(result, include_flags=False).split("|")
-        fields = result.get("fields", [])
-        grid_keys = [f["key"] for f in fields]
-        names = ["serial"] + grid_keys + ["barcode", "answers"]
-        values = dict(zip(names, cells))
-        serial = values.get("serial", "")
-        barcode = values.get("barcode", "")
-        answers = values.get("answers", "")
-        grid_vals = [values.get(k, "") for k in grid_keys]
-        flags = ";".join(result.get("validation_flags", []))
-        self.result_tree.insert("", "end", values=(
-            os.path.basename(result["image"]), serial, *grid_vals,
-            barcode, answers, result["status"], flags))
+        cells = self._result_cells(result)
+        values = [cells.get(col, "") for col in self.result_tree["columns"]]
+        self.result_tree.insert("", "end", values=values)
         self.after_idle(lambda: _autosize_tree_columns(self.result_tree))
 
     def _show_results(self, results: List[Dict[str, Any]]) -> None:
@@ -1054,6 +1044,7 @@ class OMRGui(ctk.CTk):
         ctk.CTkLabel(btns, text="Drag = add  |  Double-click row = edit",
                      text_color="gray70").pack(side="right")
         self.region_tree.bind("<Double-1>", lambda _e: self._edit_region())
+        self.region_tree.bind("<Delete>", lambda _e: self._delete_region())
 
     def _on_tool_change(self, value: str) -> None:
         kind = TOOL_TO_KIND.get(value, "grid")
@@ -1190,9 +1181,12 @@ class OMRGui(ctk.CTk):
         self.tpl_photo = ImageTk.PhotoImage(pil)
         self.canvas.create_image(0, 0, anchor="nw", image=self.tpl_photo)
         self.canvas.configure(scrollregion=(0, 0, self.tpl_img_w, self.tpl_img_h))
-        for region in self.regions:
+        selected = {self.region_tree.index(item)
+                    for item in self.region_tree.selection()}
+        for index, region in enumerate(self.regions):
             self._draw_rect(region["rect"], KIND_COLORS[region["kind"]],
-                            label=region["name"], cols=region.get("cols", 0))
+                            label=region["name"], cols=region.get("cols", 0),
+                            width=3 if index in selected else 2)
         self.temp_item = None
         if self.temp_rect:
             self._update_temp_rect()
@@ -1210,13 +1204,14 @@ class OMRGui(ctk.CTk):
             y2 * self.tpl_sy, outline="#ffffff", width=2, dash=(4, 3))
 
     def _draw_rect(self, rect: Tuple[int, int, int, int], color: str,
-                   label: str = "", dashed: bool = False, cols: int = 0) -> None:
+                   label: str = "", dashed: bool = False, cols: int = 0,
+                   width: int = 2) -> None:
         x1, y1, x2, y2 = rect
         cx1 = x1 * self.tpl_sx
         cy1 = y1 * self.tpl_sy
         cx2 = x2 * self.tpl_sx
         cy2 = y2 * self.tpl_sy
-        options: Dict[str, Any] = {"outline": color, "width": 2}
+        options: Dict[str, Any] = {"outline": color, "width": width}
         if dashed:
             options["dash"] = (4, 3)
         self.canvas.create_rectangle(cx1, cy1, cx2, cy2, **options)
@@ -1257,6 +1252,11 @@ class OMRGui(ctk.CTk):
         self.temp_rect = None
         rect = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
         if rect[2] - rect[0] < 8 or rect[3] - rect[1] < 8:
+            # A click (not a drag) selects the region under the cursor so the
+            # Edit / Delete buttons act on it immediately.
+            index = self._region_index_at(x2, y2)
+            if index is not None:
+                self._select_region_row(index)
             self._draw_canvas()
             return
         kind = TOOL_TO_KIND.get(self.tool_var.get(), "grid")
@@ -1280,7 +1280,27 @@ class OMRGui(ctk.CTk):
             "multi": multi,
         })
         self._refresh_region_list()
+        self._select_region_row(len(self.regions) - 1)
         self._draw_canvas()
+
+    def _region_index_at(self, x: int, y: int) -> Optional[int]:
+        """Return the index of the topmost region containing (x, y)."""
+        for index in range(len(self.regions) - 1, -1, -1):
+            x1, y1, x2, y2 = self.regions[index]["rect"]
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                return index
+        return None
+
+    def _select_region_row(self, index: int) -> None:
+        """Select a region in the tree so Edit / Delete operate on it."""
+        children = self.region_tree.get_children()
+        if not children:
+            return
+        index = max(0, min(index, len(children) - 1))
+        item = children[index]
+        self.region_tree.selection_set(item)
+        self.region_tree.focus(item)
+        self.region_tree.see(item)
 
     def _refresh_region_list(self) -> None:
         for item in self.region_tree.get_children():
@@ -1295,12 +1315,20 @@ class OMRGui(ctk.CTk):
     def _delete_region(self) -> None:
         selected = self.region_tree.selection()
         if not selected:
+            messagebox.showinfo("No selection",
+                                "Select a region row (or click a drawn region) "
+                                "to delete.", parent=self)
             return
-        for item in selected:
-            index = self.region_tree.index(item)
+        # Delete from the highest index down so earlier deletions do not shift
+        # the indices of the rows still waiting to be removed.
+        indices = sorted({self.region_tree.index(item) for item in selected},
+                         reverse=True)
+        for index in indices:
             if 0 <= index < len(self.regions):
                 del self.regions[index]
         self._refresh_region_list()
+        if self.regions:
+            self._select_region_row(min(indices[-1], len(self.regions) - 1))
         self._draw_canvas()
 
     def _clear_regions(self) -> None:
@@ -1365,6 +1393,7 @@ class OMRGui(ctk.CTk):
             "multi": multi,
         }
         self._refresh_region_list()
+        self._select_region_row(index)
         self._draw_canvas()
 
     def _new_template(self) -> None:
@@ -1505,7 +1534,7 @@ class OMRGui(ctk.CTk):
         self.regions = []
         for field in template.get("fields", []):
             name = field.get("name", "")
-            kind = "printed" if "serial" in name.lower() else "grid"
+            kind = "grid" if field.get("omr_roi") else "printed"
             roi = field.get("omr_roi") or field.get("hw_roi")
             if not roi:
                 continue

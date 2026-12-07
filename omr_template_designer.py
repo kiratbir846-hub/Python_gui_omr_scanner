@@ -3,7 +3,7 @@ OMR Template Designer
 =====================
 Interactive Tkinter tool that lets you MANUALLY DRAW ROI areas on a scanned OMR
 sheet and save them as a reusable JSON template for
-`python_omr_barcode_handwritten_comparison_scanner.py`.
+`omr_sheet_reader.py`.
 
 You can draw:
   * OMR Grid      -> a bubble grid / block of digit columns (0-9 top-to-bottom)
@@ -12,8 +12,9 @@ You can draw:
   * Barcode       -> the 1D barcode region
 
 Regions are drawn in the SAME coordinate space the scanner uses: the sheet is
-first perspective-aligned to an 800 x 1800 canvas, so the rectangle coordinates
-saved here map 1:1 onto the scanner's internal ROIs.
+first perspective-aligned to the scanner's normalized canvas (1000 x 2400 by
+default), so the rectangle coordinates saved here map 1:1 onto the scanner's
+internal ROIs.
 
 Regions that share the same Field Name are grouped into one field
 (e.g. an "OMR Grid" named "Subject Code" + a "Handwritten" box also named
@@ -27,7 +28,7 @@ Controls:
   * Ctrl+Z                        -> undo last region
 
 Usage:
-    py -3.14 omr_template_designer.py [scanned_image.jpg]
+    py -3 omr_template_designer.py [scanned_image.jpg]
 """
 
 import os
@@ -44,19 +45,17 @@ from PIL import Image, ImageTk
 
 # ---------------------------------------------------------------------------
 # Reuse the perspective-alignment helpers from the scanner so the template
-# coordinates match the scanner's internal 800x1800 canvas exactly.
+# coordinates match the scanner's internal canvas exactly.
 # ---------------------------------------------------------------------------
 _HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, _HERE)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
-import importlib.util
+import omr_sheet_reader as scanner
 
-_SCANNER_FILE = os.path.join(_HERE, "python_omr_barcode_handwritten_comparison_scanner.py")
-_spec = importlib.util.spec_from_file_location("omr_scanner", _SCANNER_FILE)
-scanner = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(scanner)
-
-CANVAS_W, CANVAS_H = 800, 1800  # scanner's standardized canvas size
+# The scanner normalizes every sheet to this canvas; ROIs drawn here are saved
+# in the same coordinate space and scale 1:1 when the template is loaded.
+CANVAS_W, CANVAS_H = scanner.TARGET_SIZE
 
 # Display name <-> internal kind
 KINDS = ["OMR Grid", "Handwritten", "Printed", "Barcode"]
@@ -81,7 +80,7 @@ class TemplateDesigner:
         self.root = root
         self.root.title("OMR Template Designer")
 
-        self.warped = None          # aligned BGR image (800x1800)
+        self.warped = None          # aligned BGR image (1000x2400)
         self.image_path = None
         self.scale = 0.45           # display zoom
         self._auto_fit = True       # keep the sheet fitted to the window until the user zooms
@@ -171,8 +170,8 @@ class TemplateDesigner:
         self.canvas.bind("<Motion>", self.on_hover)
         self.canvas.bind("<MouseWheel>", self.on_wheel)
         self.canvas.bind("<Configure>", self.on_canvas_configure)
-        self.root.bind("<Delete>", lambda e: self.on_delete_selected())
-        self.root.bind("<Control-z>", lambda e: self.on_undo())
+        self.root.bind("<Delete>", self._on_delete_key)
+        self.root.bind("<Control-z>", self._on_undo_key)
 
     # ------------------------------------------------------------ image load
     def load_scan(self, path):
@@ -180,11 +179,17 @@ class TemplateDesigner:
         if img is None:
             messagebox.showerror("Error", f"Unable to read image:\n{path}")
             return
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        corners = scanner.find_fiducial_markers(gray)
-        self.warped = scanner.four_point_transform(img, corners, target_size=(CANVAS_W, CANVAS_H))
+        try:
+            self.warped, info = scanner.align_sheet(img, (CANVAS_W, CANVAS_H))
+        except Exception as exc:
+            messagebox.showerror("Error", f"Could not align image:\n{exc}")
+            return
+        note = "aligned"
+        if int(info.get("fiducials_used", 0)) < 4:
+            note = "unaligned (full-frame fallback)"
         self.image_path = path
-        self.info_var.set(f"{os.path.basename(path)}  ->  aligned {CANVAS_W}x{CANVAS_H}")
+        self.info_var.set(
+            f"{os.path.basename(path)}  ->  {note} {CANVAS_W}x{CANVAS_H}")
         self._auto_fit = True
         self._fit_scale()
         self.redraw_image()
@@ -224,7 +229,7 @@ class TemplateDesigner:
         disp_w = max(1, int(CANVAS_W * self.scale))
         disp_h = max(1, int(CANVAS_H * self.scale))
         rgb = cv2.cvtColor(self.warped, cv2.COLOR_BGR2RGB)
-        pil = Image.fromarray(rgb).resize((disp_w, disp_h), Image.LANCZOS)
+        pil = Image.fromarray(rgb).resize((disp_w, disp_h), Image.Resampling.LANCZOS)
         self._photo = ImageTk.PhotoImage(pil)
         if self._img_item is None:
             self._img_item = self.canvas.create_image(0, 0, anchor="nw", image=self._photo, tags="bg")
@@ -366,12 +371,36 @@ class TemplateDesigner:
         self._refresh_list()
         self.redraw_overlay()
 
+    def _focus_is_text_input(self) -> bool:
+        """True when the user is typing in a text field (so Delete edits text)."""
+        focus = self.root.focus_get()
+        if focus is None:
+            return False
+        try:
+            return focus.winfo_class() in {
+                "Entry", "TEntry", "Spinbox", "TSpinbox", "Combobox",
+                "TCombobox", "Text",
+            }
+        except tk.TclError:
+            return False
+
+    def _on_delete_key(self, event=None):
+        if not self._focus_is_text_input():
+            self.on_delete_selected()
+
+    def _on_undo_key(self, event=None):
+        if not self._focus_is_text_input():
+            self.on_undo()
+
     def on_delete_selected(self):
         if self.selected is None or not self.regions:
+            messagebox.showinfo("No selection", "Select a region first.")
             return
         del self.regions[self.selected]
         self.selected = min(self.selected, len(self.regions) - 1) if self.regions else None
         self._refresh_list()
+        if self.selected is not None:
+            self._load_selected_into_panel()
         self.redraw_overlay()
 
     def on_undo(self):
@@ -379,6 +408,8 @@ class TemplateDesigner:
             self.regions.pop()
             self.selected = len(self.regions) - 1 if self.regions else None
             self._refresh_list()
+            if self.selected is not None:
+                self._load_selected_into_panel()
             self.redraw_overlay()
 
     def on_clear(self):
@@ -419,19 +450,35 @@ class TemplateDesigner:
             return
         with open(path, "r", encoding="utf-8") as fh:
             tpl = json.load(fh)
+        # Templates may have been drawn on a different canvas size; rescale
+        # their ROIs onto this designer's canvas so overlays and saved
+        # coordinates stay consistent.
+        tpl_canvas = tpl.get("canvas") or [CANVAS_W, CANVAS_H]
+        tw, th = float(tpl_canvas[0] or CANVAS_W), float(tpl_canvas[1] or CANVAS_H)
+        sx, sy = CANVAS_W / tw, CANVAS_H / th
+
+        def scale_roi(roi):
+            x1, y1, x2, y2 = [float(v) for v in roi]
+            return [int(round(x1 * sx)), int(round(y1 * sy)),
+                    int(round(x2 * sx)), int(round(y2 * sy))]
+
         self.regions = []
         barcode = tpl.get("barcode_roi")
         if barcode:
-            self.regions.append({"name": "Barcode", "kind": "barcode", "roi": list(barcode),
+            self.regions.append({"name": "Barcode", "kind": "barcode",
+                                 "roi": scale_roi(barcode),
                                  "cols": 0, "rows": 10, "valid_digits": None})
         for f in tpl.get("fields", []):
             if f.get("omr_roi"):
-                self.regions.append({"name": f["name"], "kind": "grid", "roi": list(f["omr_roi"]),
-                                     "cols": int(f.get("cols", 6)), "rows": int(f.get("rows", 10)),
+                self.regions.append({"name": f.get("name", "Field"), "kind": "grid",
+                                     "roi": scale_roi(f["omr_roi"]),
+                                     "cols": int(f.get("cols", 6)),
+                                     "rows": int(f.get("rows", 10)),
                                      "valid_digits": f.get("valid_digits")})
             if f.get("hw_roi"):
                 kind = "printed" if f.get("kind") == "printed" else "handwritten"
-                self.regions.append({"name": f["name"], "kind": kind, "roi": list(f["hw_roi"]),
+                self.regions.append({"name": f.get("name", "Field"), "kind": kind,
+                                     "roi": scale_roi(f["hw_roi"]),
                                      "cols": 0, "rows": 10, "valid_digits": None})
         self.selected = None
         self._refresh_list()

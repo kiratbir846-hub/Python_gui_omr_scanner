@@ -1,0 +1,41 @@
+{
+  "template_name": "GUI template",
+  "canvas": [
+    2544,
+    3632
+  ],
+  "source_image": "rgb-100-gsm.jpg",
+  "created": "2026-12-07 10:46:55",
+  "multiple_bubbles_allowed": true,
+  "barcode_roi": null,
+  "fields": [
+    {
+      "name": "MCQ Answers1-25",
+      "kind": "grid",
+      "omr_roi": [
+        339,
+        1157,
+        547,
+        2886
+      ],
+      "hw_roi": null,
+      "cols": 10,
+      "rows": 4,
+      "valid_digits": "all"
+    },
+    {
+      "name": "MCQ Answers26-50",
+      "kind": "grid",
+      "omr_roi": [
+        697,
+        1162,
+        877,
+        2911
+      ],
+      "hw_roi": null,
+      "cols": 10,
+      "rows": 4,
+      "valid_digits": "all"
+    }
+  ]
+}
