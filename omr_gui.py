@@ -70,11 +70,9 @@ TOOL_TO_KIND = {"OMR Grid": "grid", "MCQ Grid": "mcq",
 CANVAS_W, CANVAS_H = 560, 760
 
 OUTPUT_FORMATS: Tuple[str, ...] = ("txt", "json", "csv")
-# Fallback columns used when no template is loaded (original sheet layout).
+# Fallback columns used when no template is loaded.
 OUTPUT_COLUMNS: Tuple[str, ...] = (
-    "serial", "answer_book_code", "subject_code", "marks_examiner",
-    "marks_checking_asst", "examiner_id", "barcode",
-    "answers", "file", "status", "flags",
+    "serial", "answers", "file", "status", "flags",
 )
 TREE_FONT = ("Consolas", 12)
 
@@ -308,6 +306,7 @@ class OMRGui(ctk.CTk):
         self.fields: List[str] = []          # template field keys in order
         self.output_columns: List[str] = []  # all available export columns
         self.default_columns: str = ""       # comma-separated default export columns
+        self._columns_from_template: bool = False
         self._init_default_columns()
 
         # template designer state
@@ -382,12 +381,11 @@ class OMRGui(ctk.CTk):
     # Dynamic column building from template
     # ------------------------------------------------------------------
     def _init_default_columns(self) -> None:
-        """Initialise columns for the no-template fallback (original sheet)."""
-        self.fields = ["answer_book_code", "subject_code", "marks_examiner",
-                       "marks_checking_asst", "examiner_id"]
-        self.output_columns = ["serial"] + self.fields + [
-            "barcode", "answers", "file", "status", "flags"]
-        self.default_columns = ",".join(self.output_columns[:7])
+        """Initialise columns before a template is loaded."""
+        self.fields = []
+        self.output_columns = list(OUTPUT_COLUMNS)
+        self.default_columns = ",".join(self.output_columns)
+        self._columns_from_template = False
 
     def _build_columns_from_template(self, specs) -> None:
         """Rebuild export columns from the loaded template's field specs.
@@ -412,7 +410,9 @@ class OMRGui(ctk.CTk):
         columns.extend(["answers", "file", "status", "flags"])
 
         self.output_columns = columns
-        self.default_columns = ",".join(columns[:7])
+        # Default to all template-derived columns (not hardcoded).
+        self.default_columns = ",".join(columns)
+        self._columns_from_template = True
 
     def _sync_columns_with_template(self) -> None:
         """Called when a template is selected: refresh available export columns."""
@@ -436,6 +436,49 @@ class OMRGui(ctk.CTk):
                     "Template load failed",
                     f"Could not read template:\\n{template_path}\\n\\n{exc}",
                     parent=self)
+        self.columns_var.set(self.default_columns)
+        self._rebuild_result_tree()
+        self._set_tree_headings()
+
+    def _sync_columns_from_results(self, results: Sequence[Dict[str, Any]]) -> None:
+        """If no template defined the columns, derive them from scan results."""
+        if self._columns_from_template or not results:
+            return
+        grid_keys: List[str] = []
+        has_serial = False
+        has_barcode = False
+        for result in results:
+            if str(result.get("serial", "") or "").strip():
+                has_serial = True
+            if str(result.get("barcode", "") or "").strip():
+                has_barcode = True
+            for f in result.get("fields", []):
+                key = str(f.get("key", "") or "").strip()
+                if not key:
+                    continue
+                name = str(f.get("name", "") or "")
+                is_serial = bool(f.get("hw_roi")) and not f.get("roi") and (
+                    "serial" in key.lower() or "serial" in name.lower())
+                if is_serial:
+                    has_serial = True
+                    continue
+                if key == "barcode":
+                    has_barcode = True
+                    continue
+                if f.get("roi") and key not in grid_keys:
+                    grid_keys.append(key)
+        columns: List[str] = []
+        if has_serial:
+            columns.append("serial")
+        columns.extend(grid_keys)
+        if has_barcode:
+            columns.append("barcode")
+        columns.extend(["answers", "file", "status", "flags"])
+        if not columns or columns == self.output_columns:
+            return
+        self.fields = list(grid_keys)
+        self.output_columns = columns
+        self.default_columns = ",".join(columns)
         self.columns_var.set(self.default_columns)
         self._rebuild_result_tree()
         self._set_tree_headings()
@@ -588,6 +631,14 @@ class OMRGui(ctk.CTk):
         self.result_tree.bind("<Button-4>", self._on_tree_mousewheel)
         self.result_tree.bind("<Button-5>", self._on_tree_mousewheel)
 
+        # Re-populate existing results after a column rebuild.
+        for result in getattr(self, "results", []) or []:
+            cells = self._result_cells(result)
+            values = [cells.get(col, "") for col in self.result_tree["columns"]]
+            self.result_tree.insert("", "end", values=values)
+        if getattr(self, "results", None):
+            self.after_idle(lambda: _autosize_tree_columns(self.result_tree))
+
     def _set_tree_headings(self) -> None:
         """Apply template-specific heading labels to result tree columns."""
         # Map common column names to friendly labels
@@ -652,7 +703,7 @@ class OMRGui(ctk.CTk):
             name = token.strip()
             if name in available and name not in seen:
                 seen.append(name)
-        return seen or (self.output_columns[:7] if self.output_columns else list(OUTPUT_COLUMNS[:7]))
+        return seen or list(available)
 
     def _result_cells(self, result: Dict[str, Any]) -> Dict[str, str]:
         """Map every export column name to its display/export value."""
@@ -847,7 +898,14 @@ class OMRGui(ctk.CTk):
             elif kind == "record":
                 _, index, total, result = msg
                 self.results.append(result)
-                self._insert_result_row(result)
+                rebuilt = False
+                # If no template-defined columns, learn columns from first result.
+                if not self._columns_from_template and len(self.results) == 1:
+                    old_cols = list(self.output_columns)
+                    self._sync_columns_from_results(self.results)
+                    rebuilt = list(self.output_columns) != old_cols
+                if not rebuilt:
+                    self._insert_result_row(result)
                 self.progress_label.configure(text=f"{index}/{total}: scanned")
             elif kind == "done":
                 _, results, errors = msg
@@ -874,6 +932,7 @@ class OMRGui(ctk.CTk):
 
     def _show_results(self, results: List[Dict[str, Any]]) -> None:
         self.results = list(results)
+        self._sync_columns_from_results(self.results)
         for item in self.result_tree.get_children():
             self.result_tree.delete(item)
         for result in results:
@@ -1016,8 +1075,11 @@ class OMRGui(ctk.CTk):
 
         right = ctk.CTkFrame(body)
         right.pack(side="left", fill="both", expand=True, padx=(12, 0))
-        ctk.CTkLabel(right, text="Drawn regions", anchor="w").pack(
-            fill="x", padx=10, pady=(8, 4))
+        right.grid_rowconfigure(1, weight=1)
+        right.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(right, text="Drawn regions", anchor="w").grid(
+            row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
         self.region_tree = ttk.Treeview(
             right, columns=("name", "kind", "rect", "cols", "rows", "digits",
                             "multi"),
@@ -1031,18 +1093,19 @@ class OMRGui(ctk.CTk):
             self.region_tree.heading(col, text=text)
             self.region_tree.column(col, width=width, anchor="w")
         _style_treeview(self.region_tree)
-        self.region_tree.pack(fill="both", expand=True, padx=8, pady=4)
+        self.region_tree.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
 
         btns = ctk.CTkFrame(right, fg_color="transparent")
-        btns.pack(fill="x", padx=8, pady=8)
+        btns.grid(row=2, column=0, sticky="ew", padx=8, pady=(8, 2))
         ctk.CTkButton(btns, text="Edit selected", width=115,
                       command=self._edit_region).pack(side="left", padx=4)
         ctk.CTkButton(btns, text="Delete selected", width=120,
                       command=self._delete_region).pack(side="left", padx=4)
         ctk.CTkButton(btns, text="Clear all", width=100,
                       command=self._clear_regions).pack(side="left", padx=4)
-        ctk.CTkLabel(btns, text="Drag = add  |  Double-click row = edit",
-                     text_color="gray70").pack(side="right")
+        ctk.CTkLabel(right, text="Drag = add  |  Double-click row = edit",
+                     text_color="gray70", anchor="w").grid(
+            row=3, column=0, sticky="ew", padx=12, pady=(0, 8))
         self.region_tree.bind("<Double-1>", lambda _e: self._edit_region())
         self.region_tree.bind("<Delete>", lambda _e: self._delete_region())
 
@@ -1755,8 +1818,14 @@ class OMRGui(ctk.CTk):
     def _field_options(self) -> Tuple[str, ...]:
         """Return template field keys plus standard columns for rule/condition combos."""
         if self.fields:
-            return tuple(self.fields + ["barcode", "serial"])
-        return tuple(list(OUTPUT_COLUMNS)[:7])
+            opts = list(self.fields)
+            for extra in ("barcode", "serial"):
+                if extra not in opts:
+                    opts.append(extra)
+            return tuple(opts)
+        # Fall back to current output columns (template-derived when available).
+        opts = [c for c in self.output_columns if c not in ("file", "status", "flags", "answers")]
+        return tuple(opts) if opts else tuple(list(OUTPUT_COLUMNS))
 
     def _field_specs(self, base_specs: List[Tuple], field_keys: Tuple[str, ...]) -> List[Tuple]:
         """Replace None options in field combo specs with dynamic field keys."""

@@ -138,18 +138,27 @@ class TemplateDesigner:
 
         btns = ttk.Frame(panel)
         btns.grid(row=7, column=0, columnspan=2, sticky="we", pady=(8, 4))
-        ttk.Button(btns, text="Update Selected", command=self.on_update_selected).pack(side="left")
-        ttk.Button(btns, text="Delete", command=self.on_delete_selected).pack(side="left", padx=(6, 0))
-        ttk.Button(btns, text="Undo", command=self.on_undo).pack(side="left", padx=(6, 0))
-        ttk.Button(btns, text="Clear All", command=self.on_clear).pack(side="left", padx=(6, 0))
+        ttk.Button(btns, text="Update Selected", command=self.on_update_selected).grid(
+            row=0, column=0, sticky="we", padx=(0, 3), pady=2)
+        ttk.Button(btns, text="Delete", command=self.on_delete_selected).grid(
+            row=0, column=1, sticky="we", padx=(3, 0), pady=2)
+        ttk.Button(btns, text="Undo", command=self.on_undo).grid(
+            row=1, column=0, sticky="we", padx=(0, 3), pady=2)
+        ttk.Button(btns, text="Clear All", command=self.on_clear).grid(
+            row=1, column=1, sticky="we", padx=(3, 0), pady=2)
+        btns.columnconfigure(0, weight=1)
+        btns.columnconfigure(1, weight=1)
 
         ttk.Label(panel, text="Regions", font=("Segoe UI", 10, "bold")).grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 2))
         self.listbox = tk.Listbox(panel, width=34, height=16, activestyle="dotbox")
-        self.listbox.grid(row=9, column=0, columnspan=2, sticky="we")
+        self.listbox.grid(row=9, column=0, columnspan=2, sticky="nswe")
         self.listbox.bind("<<ListboxSelect>>", self.on_list_select)
 
         self.cursor_var = tk.StringVar(value="")
         ttk.Label(panel, textvariable=self.cursor_var, foreground="#666").grid(row=10, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        panel.rowconfigure(9, weight=1)
+        panel.columnconfigure(1, weight=1)
 
         # ---- right canvas ----
         right = ttk.Frame(body)
