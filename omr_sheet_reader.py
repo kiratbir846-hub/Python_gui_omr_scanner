@@ -549,8 +549,11 @@ def _estimate_slight_skew(gray: np.ndarray) -> float:
         return 0.0
     angles: List[float] = []
     for line in lines:
-        x1, y1, x2, y2 = line[0]
-        dx, dy = float(x2 - x1), float(y2 - y1)
+        coords = np.asarray(line).reshape(-1)
+        if coords.size < 4:
+            continue
+        x1, y1, x2, y2 = [float(v) for v in coords[:4]]
+        dx, dy = x2 - x1, y2 - y1
         length = np.hypot(dx, dy)
         if length < 40:
             continue
